@@ -139,8 +139,8 @@ impl Live {
         Ok(())
     }
 
-    // Cleanup drains both pipes while giving TERM handlers the same one-second
-    // grace as the shell. The caller has already snapshotted reportable status.
+    // Cleanup drains both pipes while giving TERM handlers up to one second
+    // of grace. The caller has already snapshotted reportable status.
     fn cleanup(&mut self) -> io::Result<()> {
         self.stdin.take();
         if self.status.is_some() {
@@ -163,6 +163,16 @@ impl Live {
             }
             if let Err(failure) = self.observe_exit() {
                 error.get_or_insert(failure);
+            }
+            // EOF and a reaped child do not exclude descendants that closed
+            // their pipes. Finish early only when their absence is confirmed.
+            if error.is_none()
+                && self.status.is_some()
+                && self.captures.iter().all(|capture| capture.eof)
+                && descendants.iter().all(|&pid| sys::process_gone(pid))
+            {
+                self.finished = true;
+                return Ok(());
             }
             let mut fds = [
                 sys::pollfd(

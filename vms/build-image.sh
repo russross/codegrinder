@@ -21,7 +21,10 @@ done
 
 stage=$(mktemp -d "$(pwd)/build/rootfs.XXXXXX")
 output=$(mktemp -d "$(pwd)/build/output.XXXXXX")
-trap 'rm -rf "$stage" "$output" build/$name-rootfs.ext4.part' EXIT HUP INT TERM
+trap 'rm -rf "$stage" "$output" build/$name-rootfs.ext4.part' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Fakeroot carries numeric ownership without changing the host workspace's owners.
 # Archive timestamps are unnecessary for images and may be unsupported on symlinks.
@@ -35,7 +38,7 @@ fakeroot sh -eu -c '
     cp -R "$4/." "$2/"
     [ "$5" = - ] || tar -xpmf "$5" -C "$2"
     mkdir -p "$2/usr/local/bin"
-    cp ../../dist/server/stepper.linux_riscv64 "$2/usr/local/bin/stepper"
+    cp ../../stepper/dist/stepper.linux_riscv64 "$2/usr/local/bin/stepper"
     chmod 755 "$2/usr/local/bin/stepper"
     stage=$2
     shift 5
@@ -45,21 +48,24 @@ fakeroot sh -eu -c '
     find . -print0 | cpio --null --quiet -o -H newc | gzip -1 > "$initramfs"
 ' sh "$archive" "$stage" "$(pwd)/guest" "$(pwd)/$name" "$tools" "$@"
 
-# Package installation happens once per image input change, outside browser testing.
-if ! timeout 300 qemu-system-riscv64 \
-    -machine virt -m 512M -smp 1 -nographic -no-reboot \
+# Preparation has no terminal input; serial output goes directly to its log.
+# Keep QEMU in the terminal's process group so Ctrl-C reaches it through make.
+# A stalled guest gets a bounded shutdown before the timeout forcibly kills QEMU.
+if ! timeout --foreground -k 5 300 qemu-system-riscv64 \
+    -machine virt -m 512M -smp 1 -display none -monitor none -no-reboot \
+    -serial "file:build/$name-image-setup.log" \
     -bios build/fw_dynamic.bin -kernel build/linux -initrd build/$name-setup-initramfs.gz \
     -append 'console=ttyS0,115200 rdinit=/sbin/guest-prepare riscv_isa_fallback panic=-1' \
     -netdev user,id=net -device virtio-net-device,netdev=net \
     -fsdev "local,id=output,path=$output,security_model=none" \
     -device virtio-9p-device,fsdev=output,mount_tag=output \
-    > build/$name-image-setup.log 2>&1; then
-    echo "QEMU image preparation failed; see vm/build/$name-image-setup.log" >&2
+    < /dev/null; then
+    echo "QEMU image preparation failed; see build/vms/build/$name-image-setup.log" >&2
     tail -20 build/$name-image-setup.log >&2
     exit 1
 fi
 if [ ! -f "$output/complete" ] || [ -f "$output/failed" ]; then
-    echo "Guest image preparation failed; see vm/build/$name-image-setup.log" >&2
+    echo "Guest image preparation failed; see build/vms/build/$name-image-setup.log" >&2
     tail -20 build/$name-image-setup.log >&2
     exit 1
 fi

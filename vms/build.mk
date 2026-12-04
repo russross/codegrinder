@@ -15,9 +15,16 @@ c_PACKAGES := make tzdata tcc tcc-libs-static musl-dev
 riscv_TOOLS := build/riscv-tools.tar
 c_TOOLS := -
 GUEST_SOURCES := $(shell find guest -type f | sort)
-STEPPER := ../../dist/server/stepper.linux_riscv64
+STEPPER := ../../stepper/dist/stepper.linux_riscv64
 
 all: build/assets.stamp
+
+$(IMAGES): %: build/%-config.stamp
+
+# Cargo checks the cross-build inputs. The VM follows the local binary's
+# timestamp, which Stepper publication preserves when its bytes are unchanged.
+$(STEPPER): FORCE
+	$(MAKE) -C ../../stepper riscv64-local
 
 # Inventories capture removed sources and release changes without touching unchanged inputs.
 build/guest-inputs: FORCE
@@ -48,7 +55,7 @@ $(ALPINE_ARCHIVE):
 	./scripts/fetch.sh 'https://dl-cdn.alpinelinux.org/alpine/v$(basename $(ALPINE_VERSION))/releases/riscv64/$(notdir $@)' '$(ALPINE_SHA256)' '$@'
 
 # Public declarations, runtime, and boot payloads always come from the same archive.
--include build/runtime-outputs.mk $(foreach image,$(IMAGES),build/$(image)-disk-outputs.mk) build/assets-outputs.mk build/release-outputs.mk
+-include build/runtime-outputs.mk $(foreach image,$(IMAGES),build/$(image)-disk-outputs.mk) build/release-outputs.mk
 build/riscbox.stamp: $(RISCBOX_ARCHIVE) build/riscbox-version scripts/unpack-release.py
 	python3 scripts/unpack-release.py '$(RISCBOX_ARCHIVE)' ../downloads/riscbox-$(RISCBOX_VERSION)
 	for file in ../downloads/riscbox-$(RISCBOX_VERSION)/riscbox-*/*.br; do [ -f "$$file" ] || continue; [ -f "$${file%.br}" ] || brotli -d -k "$$file"; done
@@ -110,10 +117,19 @@ $(foreach image,$(IMAGES),build/$(image)-disk-name): build/%-disk-name: build/%-
 	sh ../../scripts/outputs.sh build/$*-disk-outputs.mk DISK_$* $@ $$(find "../../dist/vms/$$(cat $@)" -type f | sort)
 	touch $@
 
-build/assets.stamp: $(foreach image,$(IMAGES),build/$(image)-disk-name) scripts/assets.py build/runtime.stamp
+# Publish the selected configuration without preparing the sibling image.
+$(foreach image,$(IMAGES),build/$(image)-config.stamp): build/%-config.stamp: build/%-disk-name scripts/assets.py build/runtime.stamp ../../dist/vms/%.cfg
+	python3 scripts/assets.py --config-only '$(RISCBOX_VERSION)' '$*'
+	touch $@
+
+$(foreach image,$(IMAGES),../../dist/vms/$(image).cfg):
+
+build/assets.stamp: $(foreach image,$(IMAGES),build/$(image)-config.stamp) build/assets.json
 	python3 scripts/assets.py '$(RISCBOX_VERSION)' $(IMAGES)
-	touch build/assets.stamp
+	touch $@
+
+build/assets.json:
 
 FORCE:
-.PHONY: all FORCE
+.PHONY: all $(IMAGES) FORCE
 .DELETE_ON_ERROR:

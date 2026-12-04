@@ -173,6 +173,13 @@ pub fn signal(pid: u32, signal: i32) {
     unsafe { libc::kill(pid as libc::pid_t, signal) };
 }
 
+pub fn process_gone(pid: u32) -> bool {
+    // Only ESRCH proves absence. Permission errors and unreaped zombies leave
+    // enough uncertainty to retain the cleanup grace period.
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 #[cfg(target_os = "linux")]
 fn process_parents() -> io::Result<Vec<(u32, u32)>> {
     let mut parents = Vec::new();

@@ -29,6 +29,7 @@ pub const PASSBACK_FAILED_PERMANENT: &str = "post_failed_permanent";
 const USER_AGENT_VALUE: &str = concat!("CodeGrinder/", env!("CARGO_PKG_VERSION"));
 const STARTUP_RECOVERY_JITTER: Duration = Duration::from_secs(10 * 60);
 const GRADE_PASSBACK_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_GRADE_REPORT_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 enum GradePassbackError {
@@ -297,6 +298,51 @@ pub fn build_grade_report_html(
     body.join("\n")
 }
 
+fn truncate_grade_report(mut html: String) -> String {
+    let original_len = html.len();
+    if original_len <= MAX_GRADE_REPORT_BYTES {
+        return html;
+    }
+
+    // Reserve room for the notice and the deepest nesting in the report template.
+    let notice = |removed| format!("\n<p>Report truncated. {removed} bytes removed.</p>");
+    let closing_budget = "</code></pre>".len().max("</span></pre>".len());
+    let budget = MAX_GRADE_REPORT_BYTES - notice(original_len).len() - closing_budget;
+    let mut end = html.floor_char_boundary(budget);
+
+    // Only generated tags contain literal '<', and all text ampersands begin
+    // an escaped entity. Back up if the prefix ends inside either token.
+    if let Some(start) = html[..end].rfind(['<', '&']) {
+        let terminator = if html.as_bytes()[start] == b'<' { '>' } else { ';' };
+        if !html[start..end].contains(terminator) {
+            end = start;
+        }
+    }
+    html.truncate(end);
+
+    // The template emits only paired tags with no '>' inside attributes.
+    let mut open_tags = Vec::new();
+    for tag in html.split('<').skip(1) {
+        if tag.starts_with('/') {
+            open_tags.pop();
+        } else {
+            let name = tag.split([' ', '>']).next().unwrap_or_default();
+            open_tags.push(match name {
+                "h1" => "</h1>",
+                "code" => "</code>",
+                "pre" => "</pre>",
+                "span" => "</span>",
+                _ => unreachable!("unexpected grade report tag {name}"),
+            });
+        }
+    }
+    for closing in open_tags.into_iter().rev() {
+        html.push_str(closing);
+    }
+    html.push_str(&notice(original_len - end));
+    html
+}
+
 pub fn spawn_grade_passback(
     db: Db,
     config: Arc<ServerConfig>,
@@ -304,6 +350,7 @@ pub fn spawn_grade_passback(
     report_html: String,
 ) {
     tokio::spawn(async move {
+        let report_html = truncate_grade_report(report_html);
         let names = assignment_log_names(
             &db,
             &AssignmentKey {
@@ -810,6 +857,36 @@ mod tests {
         assert!(html.contains("<pre><code>a &lt; b</code></pre>"));
         assert!(html.contains("image.bin</code> (binary contents)"));
         assert!(!html.contains(char::REPLACEMENT_CHARACTER));
+    }
+
+    #[test]
+    fn oversized_grade_report_trims_partial_tokens_and_closes_the_retained_prefix() {
+        let prefix = "<pre><span style=\"font-weight:bold\">";
+        // Put each token across the cutoff while retaining the open ANSI span.
+        for token in ["é", "&amp;", "</span>"] {
+            let remaining = if token == "</span>" { "</pre>" } else { "</span></pre>" };
+            let reserved = "</span></pre>\n<p>Report truncated. 262144 bytes removed.</p>".len();
+            let padding = MAX_GRADE_REPORT_BYTES - reserved - prefix.len() - 1;
+            let retained = format!("{prefix}{}", "a".repeat(padding));
+            let original = format!("{retained}{token}{remaining}\n<pre>{}</pre>", "x".repeat(1000));
+            let removed = original.len() - retained.len();
+            let clipped = truncate_grade_report(original);
+            assert!(clipped.len() <= MAX_GRADE_REPORT_BYTES);
+            assert_eq!(
+                clipped,
+                format!(
+                    "{retained}</span></pre>\n<p>Report truncated. {removed} bytes removed.</p>"
+                ),
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn grade_report_at_the_byte_limit_is_preserved() {
+        let html = format!("<pre>{}</pre>", "a".repeat(MAX_GRADE_REPORT_BYTES - 11));
+        assert_eq!(html.len(), MAX_GRADE_REPORT_BYTES);
+        assert_eq!(truncate_grade_report(html.clone()), html);
     }
 
     #[test]

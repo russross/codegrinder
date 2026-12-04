@@ -1,9 +1,13 @@
 .DEFAULT_GOAL := all
 
 # Source overlays and preparation scripts execute inside the shared build tree.
-all:
+# Stage once and share one dependency graph even when both images are named.
+all c riscv: images
+
+VM_GOALS := $(filter all c riscv,$(MAKECMDGOALS))
+images:
 	python3 ../scripts/stage-sources.py . ../build/vms
-	$(MAKE) -C ../build/vms -f build.mk
+	$(MAKE) -C ../build/vms -f build.mk $(or $(VM_GOALS),all)
 
 mostlyclean:
 	python3 ../client/scripts/prune.py --vm-only
@@ -12,4 +16,4 @@ mostlyclean:
 clean:
 	rm -rf ../build/vms ../dist/vms
 
-.PHONY: all mostlyclean clean
+.PHONY: all c riscv images mostlyclean clean

@@ -189,7 +189,8 @@ class BuildTests(unittest.TestCase):
         self.write("client/index.ts", "source")
         self.write("client/index.template.html", "{{app}} {{style}} {{favicon}}")
         self.write("client/favicon.svg", "icon")
-        self.write("stepper/Makefile", "riscv64:\n\t@mkdir -p dist\n\t@test -f dist/stepper.linux_riscv64 || echo runner > dist/stepper.linux_riscv64\n")
+        self.write("stepper/Makefile", "riscv64-local:\n\tsh ../scripts/publish-client.sh runner dist/stepper.linux_riscv64\n")
+        self.write("stepper/runner", "runner")
         self.write("tools/uv", '#!/bin/sh\nshift 3\nexec python3 "$@"\n', executable=True)
         self.write("build/downloads/alpine-minirootfs-3.24.3-riscv64.tar.gz", "alpine")
         self.write("build/downloads/risclet-0.5.5", "risclet")
@@ -211,11 +212,12 @@ print(name)
 import sys
 from pathlib import Path
 name = sys.argv[1]
-Path(f"build/{name}-rootfs.ext4").write_bytes(Path("guest/etc/inittab").read_bytes() + name.encode())
+Path(f"build/{name}-rootfs.ext4").write_bytes(Path("guest/etc/inittab").read_bytes() + Path("../../stepper/dist/stepper.linux_riscv64").read_bytes() + name.encode())
 ''', executable=True)
 
     def test_client_incremental_publication_and_source_deletions(self) -> None:
         self.vm_fixture()
+        self.make(".", "vms")
         self.make("client", "-j4")
         page = self.root / "dist/client/index.html"
         first = page.stat().st_mtime_ns
@@ -240,6 +242,27 @@ Path(f"build/{name}-rootfs.ext4").write_bytes(Path("guest/etc/inittab").read_byt
         self.assertTrue((self.root / "build/client/google/protobuf/duration.ts").exists())
         self.assertFalse((self.root / "client/codegrinder.ts").exists())
         self.assertFalse((self.root / "client/node_modules").exists())
+
+    def test_vm_targets_follow_local_stepper(self) -> None:
+        self.vm_fixture()
+        c = self.root / "build/vms/build/c-rootfs.ext4"
+        riscv = c.with_name("riscv-rootfs.ext4")
+        self.make("vms", "c")
+        self.assertTrue((self.root / "dist/vms/c.cfg").exists())
+        self.assertFalse(riscv.exists())
+        c_timestamp = c.stat().st_mtime_ns
+        self.make("vms", "riscv")
+        self.assertTrue((self.root / "dist/vms/riscv.cfg").exists())
+        self.assertEqual(c.stat().st_mtime_ns, c_timestamp)
+
+        # A new cross-build invalidates both images in the same Make invocation.
+        self.write("stepper/runner", "updated runner")
+        self.make(".", "-j4", "vms")
+        for image in (c, riscv):
+            self.assertIn(b"updated runner", image.read_bytes())
+        timestamps = [image.stat().st_mtime_ns for image in (c, riscv)]
+        self.make(".", "vms")
+        self.assertEqual([image.stat().st_mtime_ns for image in (c, riscv)], timestamps)
 
     def test_vm_missing_outputs_and_download_cache(self) -> None:
         self.vm_fixture()
@@ -266,6 +289,7 @@ Path(f"build/{name}-rootfs.ext4").write_bytes(Path("guest/etc/inittab").read_byt
 
     def test_cleanup_preserves_published_assets_and_private_data(self) -> None:
         self.vm_fixture()
+        self.make(".", "vms")
         self.make("client")
         page = self.root / "dist/client/index.html"
         inventory = (page.parent / ".published-assets.json").read_text()

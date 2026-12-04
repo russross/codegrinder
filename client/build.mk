@@ -3,7 +3,11 @@ PROTO_OUTPUTS := codegrinder.ts codegrinder.client.ts google/protobuf/duration.t
 UI_SOURCES := $(filter-out $(PROTO_OUTPUTS) %.test.ts style.css,$(wildcard *.ts *.css)) tsconfig.json webpack.config.mjs
 VM_INPUTS := ../vms/build/assets.json ../vms/build/riscbox/riscbox.d.ts
 
-all: ../../dist/client/index.html $(addprefix ../../dist/client/,app.js.br index.html.br style.css.br)
+all: ../../dist/client/index.html
+	$(MAKE) -f build.mk compressed
+
+# Check source timestamps only after publication has finished replacing the assets.
+compressed: $(addprefix ../../dist/client/,app.js.br index.html.br style.css.br)
 proto: $(PROTO_OUTPUTS)
 
 # Inventories capture source edits and deletions without invalidating unchanged bundles.
@@ -36,7 +40,7 @@ build/ui/.built: node_modules/.installed $(VM_INPUTS) build/ui-inputs $(PROTO_OU
 	python3 scripts/publish.py
 
 # Recreate compressed variants when their source changes or the variant is missing.
-../../dist/client/%.br: ../../dist/client/% | ../../dist/client/index.html
+../../dist/client/%.br: ../../dist/client/%
 	brotli -f -k -o $@ $<
 
 ../../dist/client/app.js ../../dist/client/style.css:
@@ -54,5 +58,5 @@ test-browser: all
 	bun run test:browser
 
 FORCE:
-.PHONY: all proto check test test-widgets test-browser FORCE
+.PHONY: all compressed proto check test test-widgets test-browser FORCE
 .DELETE_ON_ERROR:

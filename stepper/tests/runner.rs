@@ -370,11 +370,20 @@ fn executable_shell_text_without_a_shebang_retains_shell_execution() {
 }
 
 #[test]
+fn mismatch_cleanup_finishes_promptly_after_term() {
+    let fixture = Fixture::new(b"> right\n");
+    let start = Instant::now();
+    let output = fixture.shell("printf 'wrong\\n'; while :; do :; done");
+    assert_result(&output, 1, "incorrect stdout");
+    assert!(start.elapsed() < Duration::from_millis(900), "cleanup retained the grace period");
+}
+
+#[test]
 fn interrupt_kills_a_term_resistant_descendant() {
     let fixture = Fixture::new(b"> waiting\n");
     fs::write(
         fixture.0.join("descendant.sh"),
-        b"trap '' TERM\necho $$ > descendant.pid\nwhile :; do :; done\n",
+        b"trap '' TERM\nexec >/dev/null 2>&1\necho $$ > descendant.pid\nwhile :; do :; done\n",
     )
     .unwrap();
     let mut manager = fixture
@@ -394,11 +403,13 @@ fn interrupt_kills_a_term_resistant_descendant() {
         .trim()
         .parse::<i32>()
         .unwrap();
+    let cleanup_start = Instant::now();
     unsafe {
         libc::kill(manager.id() as i32, libc::SIGTERM);
     }
     let status = manager.wait().unwrap();
     assert_eq!(status.code(), Some(143));
+    assert!(cleanup_start.elapsed() >= Duration::from_millis(900));
     // An orphan may briefly be a zombie while the host's init reaps it. A
     // successful signal probe alone therefore does not prove it is still alive.
     let output = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();

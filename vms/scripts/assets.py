@@ -45,7 +45,7 @@ def payload(pattern: str) -> str:
     return matches[0]
 
 
-def prepare(version: str, names: list[str]) -> None:
+def prepare(version: str, names: list[str], *, config_only: bool) -> None:
     # All boot URLs resolve within the matching immutable runtime release.
     if re.fullmatch(r"\d+\.\d+\.\d+", version) is None:
         raise ValueError("expected Riscbox release version")
@@ -53,41 +53,43 @@ def prepare(version: str, names: list[str]) -> None:
     runtime = f"../vms/{directory}"
     release = directory
     assets: dict[str, dict[str, str]] = {}
-    outputs = ["build/assets.json"]
     for name in names:
-        drive = Path(f"build/{name}-disk-name").read_text(encoding="utf-8").strip()
-        config: Configuration = {
-            "version": 1, "machine": "riscv64", "memory_size": 256,
-            "bios": f"{release}/fw_dynamic.bin",
-            "kernel": f"{release}/linux",
-            "cmdline": "root=/dev/vda rw rootfstype=ext4 console=hvc0 quiet loglevel=0",
-            "console": "virtio", "drive0": {"file": f"{drive}/blk.txt"},
-            "fs0": {"server": "workspace", "tag": "shared"},
-        }
-        content = json.dumps(config, indent=2) + "\n"
         filename = f"{name}.cfg"
-        write_changed(Path("../../dist/vms") / filename, content)
+        if config_only:
+            drive = Path(f"build/{name}-disk-name").read_text(encoding="utf-8").strip()
+            config: Configuration = {
+                "version": 1, "machine": "riscv64", "memory_size": 256,
+                "bios": f"{release}/fw_dynamic.bin",
+                "kernel": f"{release}/linux",
+                "cmdline": "root=/dev/vda rw rootfstype=ext4 console=hvc0 quiet loglevel=0",
+                "console": "virtio", "drive0": {"file": f"{drive}/blk.txt"},
+                "fs0": {"server": "workspace", "tag": "shared"},
+            }
+            write_changed(Path("../../dist/vms") / filename, json.dumps(config, indent=2) + "\n")
+            continue
+
         assets[name] = {
             "configUrl": f"../vms/{filename}",
             "runtimeUrl": f"{runtime}/riscbox.js",
             "wasmUrl": f"{runtime}/riscbox.wasm",
         }
-        outputs.append(f"../../dist/vms/{filename}")
+
+    if config_only:
+        return
 
     # Stable configurations are revalidated when a VM starts.
     write_changed(Path("build/assets.json"), json.dumps(assets, indent=2) + "\n")
-    Path("build/assets-outputs.mk").write_text(
-        f"ASSETS_OUTPUTS := {' '.join(outputs)}\n"
-        "build/assets.stamp: $(ASSETS_OUTPUTS)\n$(ASSETS_OUTPUTS):\n",
-        encoding="utf-8",
-    )
 
 
 def main() -> int:
     try:
-        if len(sys.argv) < 3:
-            raise ValueError("expected Riscbox release version")
-        prepare(sys.argv[1], sys.argv[2:])
+        args = sys.argv[1:]
+        config_only = args[:1] == ["--config-only"]
+        if config_only:
+            args = args[1:]
+        if len(args) < 2:
+            raise ValueError("expected Riscbox release version and VM names")
+        prepare(args[0], args[1:], config_only=config_only)
     except (OSError, ValueError) as error:
         print(f"VM assets: {error}", file=sys.stderr)
         return 1
