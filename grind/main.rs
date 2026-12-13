@@ -61,15 +61,13 @@ enum Command {
     Login(LoginArgs),
     #[command(about = "list all of your active assignments")]
     List(ExtraArgs),
-    #[command(
-        about = "download new assignments, save work, refresh files and delete extra files in all downloaded problems"
-    )]
+    #[command(about = "download new assignments, save work, etc., for all problems")]
     Sync(ExtraArgs),
-    #[command(about = "save your work and submit it for grading")]
+    #[command(about = "submit your work for grading")]
     Grade(ExtraArgs),
-    #[command(about = "save your work and run an action on the server")]
+    #[command(about = "run an action on the server")]
     Action(ActionArgs),
-    #[command(about = "go back to the beginning of the current step for specified files")]
+    #[command(about = "reset specified files to beginning of the current step")]
     Reset(ResetArgs),
     #[command(about = "create a new problem/problem set (authors only)")]
     Create(CreateArgs),

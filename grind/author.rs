@@ -8,17 +8,21 @@ use crate::config::{ApiTrace, Config, home_dir, load_config, program_name, write
 use crate::daycare::run_author_problem;
 use crate::error::{CliError, Result, fail};
 use crate::files::{update_files, workspace_file_map};
-use crate::presentation::{print_problem_catalog, sorted_student_assignment_items};
+use crate::presentation::{
+    print_problem_catalog, print_student_assignment_items, print_student_assignment_report,
+    sorted_student_assignment_items,
+};
 use crate::proto::codegrinder::{
-    AuthorFile, AuthorProblemAction, AuthorProblemDraft, AuthorProblemStepDraft, ProblemSet,
-    ProblemSetBundle, ProblemSetProblem, RunAuthorProblemRequest, SaveMode, WorkspaceFileState,
-    run_author_problem_request,
+    AssignmentKey, AssignmentListItem, AuthorFile, AuthorProblemAction, AuthorProblemDraft,
+    AuthorProblemStepDraft, ProblemSet, ProblemSetBundle, ProblemSetProblem,
+    RunAuthorProblemRequest, SaveMode, WorkspaceFileState, run_author_problem_request,
 };
 use crate::student::resolve_student_problem;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::tempdir_in;
@@ -171,53 +175,19 @@ pub async fn command_student(search: Vec<String>, trace: ApiTrace) -> Result<()>
         ))?;
     }
     let mut session = connect(trace).await?;
-    let items =
-        sorted_student_assignment_items(session.list_assignments(search, true).await?.items);
-    if items.is_empty() {
-        fail("no assignments found matching the terms you gave")?;
-    }
-    validate_student_assignment_items(&items)?;
-    let user_ids = items
-        .iter()
-        .filter_map(|item| item.assignment.as_ref().map(|assignment| assignment.user_id.clone()))
-        .collect::<BTreeSet<_>>();
-    let longest_num = items.len().to_string().len();
-    let mut prev_user_id = String::new();
-    for (index, item) in items.iter().enumerate() {
-        let Some(assignment) = item.assignment.as_ref() else {
-            return fail("server returned a student assignment without an assignment key");
-        };
-        if assignment.user_id != prev_user_id {
-            if !prev_user_id.is_empty() {
-                println!();
-            }
-            prev_user_id = assignment.user_id.clone();
-            println!("{} ({})", item.user_name, item.user_login);
-            println!("{}", "-".repeat(item.user_name.len() + item.user_login.len() + 3));
-        }
-        let when = item
-            .due_at
-            .as_ref()
-            .map(|ts| format_utc_timestamp(ts.seconds))
-            .unwrap_or_else(|| "no due date".to_string());
-        println!(
-            "{:>longest_num$}. {} ({}) [{when}]",
-            index + 1,
-            assignment.problem_set_id,
-            item.course_name
+    let response = session.list_assignments(search, true).await?;
+    let rows = sorted_student_assignment_items(&response.items)?;
+    let Some((&(key, item), earlier)) = rows.split_last() else {
+        return fail("no assignments found matching the terms you gave");
+    };
+    print_student_assignment_items(&rows);
+    println!();
+    if earlier.first().is_some_and(|(first, _)| first.user_id != key.user_id) {
+        return fail(
+            "the search found assignments for more than one user\n   repeat the search with additional terms\n   to narrow the results to a single student",
         );
     }
-    println!();
-    if user_ids.len() == 1 {
-        let Some(item) = items.last().cloned() else {
-            return fail("no assignments found matching the terms you gave");
-        };
-        download_student_assignment(&mut session, item).await
-    } else {
-        fail(
-            "the search found assignments for more than one user\n   repeat the search with additional terms\n   to narrow the results to a single student",
-        )
-    }
+    download_student_assignment(&mut session, key, item).await
 }
 
 pub async fn command_create(
@@ -483,38 +453,25 @@ pub fn active_problem_type(layout: &AuthorProblemLayout) -> Result<String> {
 
 async fn download_student_assignment(
     session: &mut Session,
-    item: crate::proto::codegrinder::AssignmentListItem,
+    key: &AssignmentKey,
+    item: &AssignmentListItem,
 ) -> Result<()> {
-    let Some(assignment) = item.assignment.clone() else {
-        return fail("server returned a student assignment without an assignment key");
-    };
-    println!(
-        "[{}] assignment {}/{}",
-        item.user_name, assignment.course_id, assignment.problem_set_id
-    );
+    let info = session.get_assignment(key.clone()).await?;
     let root = tempdir_in("/tmp")?;
     let root_dir = root.path().to_path_buf();
-    let change_to =
-        download_assignment_to_root(session, assignment, &root_dir, &root_dir.to_string_lossy())
-            .await?;
+    let change_to = download_assignment_to_root(session, &info, &root_dir).await?;
     let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-    println!("exit shell when finished");
-    println!("deleting {}", root_dir.display());
+    print_student_assignment_report(key, item, &info);
+    println!("\nExit the shell when finished.");
+    io::stdout().flush()?;
     let status = Command::new(shell).current_dir(change_to).status()?;
+    root.close()?;
+    println!("Deleted {}", root_dir.display());
     if status.success() {
         Ok(())
     } else {
         fail(format!("error waiting for shell to terminate: {status}"))
     }
-}
-
-fn validate_student_assignment_items(
-    items: &[crate::proto::codegrinder::AssignmentListItem],
-) -> Result<()> {
-    if items.iter().any(|item| item.assignment.is_none()) {
-        return fail("server returned a student assignment without an assignment key");
-    }
-    Ok(())
 }
 
 fn gather_step_tree(
@@ -650,59 +607,8 @@ fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
-fn format_utc_timestamp(seconds: i64) -> String {
-    const MONTHS: [&str; 12] =
-        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let days = seconds.div_euclid(86_400);
-    let seconds_of_day = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    let hour = seconds_of_day / 3_600;
-    let minute = (seconds_of_day % 3_600) / 60;
-    format!(
-        "{day:02} {} {:02} {hour:02}:{minute:02} UTC",
-        MONTHS[(month - 1) as usize],
-        year.rem_euclid(100)
-    )
-}
-
-fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
-    let days = days_since_epoch + 719_468;
-    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
-    let day_of_era = days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    year += if month <= 2 { 1 } else { 0 };
-    (year, month, day)
-}
-
 async fn connect(trace: ApiTrace) -> Result<Session> {
     let mut config = load_config()?;
     config.trace = trace;
     Session::connect(config, trace).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::validate_student_assignment_items;
-    use crate::proto::codegrinder::{AssignmentKey, AssignmentListItem};
-
-    #[test]
-    fn student_assignment_items_require_assignment_keys() {
-        let items = vec![AssignmentListItem {
-            assignment: Some(AssignmentKey {
-                user_id: "u1".to_string(),
-                course_id: "c1".to_string(),
-                problem_set_id: "ps1".to_string(),
-            }),
-            ..AssignmentListItem::default()
-        }];
-
-        assert!(validate_student_assignment_items(&items).is_ok());
-        assert!(validate_student_assignment_items(&[AssignmentListItem::default()]).is_err());
-    }
 }

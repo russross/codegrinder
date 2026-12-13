@@ -75,8 +75,20 @@ pub fn list_assignments(
     include_student_context: bool,
     ip_allowed: bool,
 ) -> AppResult<Vec<AssignmentListItem>> {
-    let mut sql =
-        String::from("SELECT * FROM accessible_assignment_fields WHERE viewer_user_id = ?");
+    let mut sql = String::from("SELECT accessible_assignment_fields.*, ");
+    if include_student_context {
+        sql.push_str(
+            "(SELECT commit_updated_at FROM commits
+              WHERE commits.user_id = accessible_assignment_fields.assignment_user_id
+                AND commits.course_id = accessible_assignment_fields.course_id
+                AND commits.problem_set_id = accessible_assignment_fields.problem_set_id
+              ORDER BY julianday(commit_updated_at) DESC, commit_updated_at DESC
+              LIMIT 1)",
+        );
+    } else {
+        sql.push_str("NULL");
+    }
+    sql.push_str(" AS last_activity_at FROM accessible_assignment_fields WHERE viewer_user_id = ?");
     let mut values: Vec<String> = vec![current_user.user_id.clone()];
     if !include_student_context {
         sql.push_str(" AND is_owner");
@@ -112,6 +124,7 @@ pub fn list_assignments(
             prerequisite_problem_set_id: row
                 .get::<_, Option<String>>("prerequisite_problem_set_id")?
                 .unwrap_or_default(),
+            last_activity_at: timestamp_opt(row.get("last_activity_at")?).map_err(to_sql_err)?,
         })
     })?;
     let mut items = rows.collect::<Result<Vec<_>, _>>()?;
@@ -220,7 +233,15 @@ pub fn get_assignment(
     let access = assignment_access(conn, current_user, key, ip_allowed)?;
     // Assignment summaries include progress for every problem in the set.
     let mut stmt = conn.prepare(
-        "SELECT problem_id, problem_note, current_step_number, first_step_number, last_step_number, completed FROM assignment_problem_progress WHERE user_id = ? AND course_id = ? AND problem_set_id = ? ORDER BY problem_id",
+        "SELECT progress.problem_id, progress.problem_note, progress.current_step_number,
+                progress.first_step_number, progress.last_step_number, progress.completed,
+                scores.problem_score, problem_steps.step_note
+         FROM assignment_problem_progress AS progress
+         NATURAL JOIN assignment_problem_scores AS scores
+         JOIN problem_steps ON problem_steps.problem_id = progress.problem_id
+            AND problem_steps.step_number = progress.current_step_number
+         WHERE user_id = ? AND course_id = ? AND problem_set_id = ?
+         ORDER BY progress.problem_id",
     )?;
     let problems = stmt
         .query_map(params![key.user_id, key.course_id, key.problem_set_id], |row| {
@@ -231,6 +252,8 @@ pub fn get_assignment(
                 first_step_number: row.get(3)?,
                 last_step_number: row.get(4)?,
                 completed: row.get(5)?,
+                problem_score: row.get(6)?,
+                step_note: row.get(7)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1073,12 +1096,14 @@ mod tests {
         assert_eq!(full.problems[0].current_step_number, 2);
         assert!(full.problems[0].last_step_number > full.problems[0].first_step_number);
         assert!(!full.problems[0].completed);
+        assert_eq!(full.problems[0].step_note, "Step");
         let full_score = list_assignments(&conn, &student, &["Base".to_owned()], false, true)
             .unwrap()
             .pop()
             .unwrap()
             .assignment_score;
-        assert!(full_score > 0.0 && full_score < 1.0);
+        assert_eq!(full_score, 0.35);
+        assert_eq!(full.problems[0].problem_score, full_score);
 
         let slice = get_assignment(&conn, &student, &key("student", "slice1"), true).unwrap();
         assert_eq!(slice.problems[0].first_step_number, 1);
@@ -1091,6 +1116,34 @@ mod tests {
             .unwrap()
             .assignment_score;
         assert_eq!(slice_score, 1.0);
+        assert_eq!(slice.problems[0].problem_score, slice_score);
+    }
+
+    #[test]
+    fn student_assignment_activity_uses_latest_saved_commit_for_each_assignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_test_connection(&dir.path().join("db.sqlite")).unwrap();
+        seed_store_fixture(&conn);
+        insert_assignment(&conn, "student", "base", None, None);
+        insert_assignment(&conn, "student", "slice1", None, None);
+        insert_commit(&conn, "student", "base", 1, true, &[("answer.txt", b"passed")]);
+        insert_commit(&conn, "student", "base", 2, false, &[("answer.txt", b"partial")]);
+        conn.execute_batch(
+            "UPDATE commits SET commit_created_at = '2026-01-01 00:00:00',
+                commit_updated_at = CASE step_number
+                    WHEN 1 THEN '2026-01-02T00:00:00+00:00'
+                    ELSE '2026-01-02 01:00:00'
+                END;",
+        )
+        .unwrap();
+
+        let rows = list_assignments(&conn, &user(&conn, "teacher"), &[], true, true).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].last_activity_at,
+            crate::timeutil::timestamp_opt(Some("2026-01-02 01:00:00".to_owned())).unwrap()
+        );
+        assert!(rows[1].last_activity_at.is_none());
     }
 
     #[test]

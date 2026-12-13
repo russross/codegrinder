@@ -539,37 +539,50 @@ CREATE VIEW accessible_assignment_commit_policy AS
         END AS not_saved_not_owner
     FROM accessible_assignment_policy;
 
--- Correlation bounds both aggregation stages to the selected assignment's scope.
+-- Correlation bounds scoring to each assignment and its authored step scope.
+CREATE VIEW assignment_problem_scores AS
+    SELECT
+        assignments.user_id,
+        assignments.course_id,
+        assignments.problem_set_id,
+        problem_set_problems.problem_id,
+        problem_set_problems.problem_weight,
+        (
+            SELECT
+                CASE
+                    WHEN SUM(CAST(scope.step_weight AS REAL)) <= 0 THEN 0.0
+                    ELSE SUM(COALESCE(commits.score, 0.0) * CAST(scope.step_weight AS REAL))
+                        / SUM(CAST(scope.step_weight AS REAL))
+                END
+            FROM problem_set_step_scope AS scope
+            LEFT JOIN commits
+                ON commits.user_id = assignments.user_id
+                AND commits.course_id = assignments.course_id
+                AND commits.problem_set_id = scope.problem_set_id
+                AND commits.problem_id = scope.problem_id
+                AND commits.step_number = scope.step_number
+            WHERE scope.problem_set_id = assignments.problem_set_id
+                AND scope.problem_id = problem_set_problems.problem_id
+        ) AS problem_score
+    FROM assignments
+    NATURAL JOIN problem_set_problems
+    WHERE EXISTS (
+        SELECT 1 FROM problem_set_step_scope AS scope
+        WHERE scope.problem_set_id = assignments.problem_set_id
+            AND scope.problem_id = problem_set_problems.problem_id
+    );
+
 CREATE VIEW assignment_scores AS
     SELECT
         assignments.user_id,
         assignments.course_id,
         assignments.problem_set_id,
         (
-            SELECT
-                CASE
-                    WHEN SUM(problem_weight) <= 0 THEN 0.0
-                    ELSE SUM(problem_score * problem_weight) / CAST(SUM(problem_weight) AS REAL)
-                END
-            FROM (
-                SELECT
-                    scope.problem_id,
-                    CAST(scope.problem_weight AS REAL) AS problem_weight,
-                    CASE
-                        WHEN SUM(CAST(scope.step_weight AS REAL)) <= 0 THEN 0.0
-                        ELSE SUM(COALESCE(commits.score, 0.0) * CAST(scope.step_weight AS REAL))
-                            / SUM(CAST(scope.step_weight AS REAL))
-                    END AS problem_score
-                FROM problem_set_step_scope AS scope
-                LEFT JOIN commits
-                    ON commits.user_id = assignments.user_id
-                    AND commits.course_id = assignments.course_id
-                    AND commits.problem_set_id = assignments.problem_set_id
-                    AND commits.problem_id = scope.problem_id
-                    AND commits.step_number = scope.step_number
-                WHERE scope.problem_set_id = assignments.problem_set_id
-                GROUP BY scope.problem_id, scope.problem_weight
-            )
+            SELECT SUM(problem_score * problem_weight) / CAST(SUM(problem_weight) AS REAL)
+            FROM assignment_problem_scores AS scores
+            WHERE scores.user_id = assignments.user_id
+                AND scores.course_id = assignments.course_id
+                AND scores.problem_set_id = assignments.problem_set_id
         ) AS assignment_score
     FROM assignments
     WHERE EXISTS (

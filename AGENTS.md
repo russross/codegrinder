@@ -332,8 +332,8 @@ Automatic Git history
 - It requires search terms; without terms it fails with guidance.
 - `grind` calls `ListAssignments` with the provided search terms and `include_student_context=True`.
 - The server owns which student assignments are visible to the instructor and returns the student context needed for presentation.
-- `grind` prints sorted matching assignments grouped by student. If matches cover more than one user, it must fail and ask for narrower terms.
-- If matches cover exactly one user, `grind` downloads the most recent matching assignment into a private temporary directory under `/tmp`, opens an interactive shell in that workspace, and deletes the temporary directory after the shell exits.
+- `grind` prints unnumbered matching assignments in student/course blocks headed by the student name, login, and course title. Align the completion percentage, problem set ID, and last saved-work timestamp. Sort within each course by activity time and order a student's courses by their newest matching assignment. Assignments without saved work sort before dated assignments. If matches cover more than one user, fail and ask for narrower terms.
+- If matches cover exactly one user, download the final listed assignment into a private temporary directory under `/tmp`. Before opening the interactive shell there, print the student, course, problem set, and per-problem weighted completion, current step within the assignment scope, and step note. For a slice starting after step one, also show the original step number. Print the cleanup message after the shell exits and the checkout is removed.
 - Student downloads use the same `GetAssignment` and `GetWorkspace` download semantics as `grind sync`, including server-side availability enforcement.
 - `grind student` must not save commits, run daycare, mutate the student's server state, or write into the instructor's configured workspace root.
 

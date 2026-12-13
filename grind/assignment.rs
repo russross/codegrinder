@@ -142,24 +142,18 @@ fn problem_directory(root: &Path, info: &GetAssignmentResponse, id: &str) -> Pat
 
 pub async fn download_assignment_to_root(
     session: &mut Session,
-    assignment: AssignmentKey,
+    info: &GetAssignmentResponse,
     root_dir: &Path,
-    pretty_root: &str,
 ) -> Result<PathBuf> {
-    let info = session.get_assignment(assignment).await?;
-    let assignment = assignment_key_from_summary(&info)?;
+    let assignment = assignment_key_from_summary(info)?;
     let target_dir = assignment_directory(root_dir, &info.course_name, &assignment.problem_set_id);
-    let pretty_full = abbreviate_home(
-        &PathBuf::from(pretty_root)
-            .join(course_directory(&info.course_name))
-            .join(&assignment.problem_set_id),
-    );
+    let pretty_full = abbreviate_home(&target_dir);
     if target_dir.exists() {
         fail(format!(
             "directory {pretty_full} already exists\ndelete it first if you want to re-download the assignment"
         ))?;
     }
-    download_assignment_summary(session, &info, &target_dir, &pretty_full).await?;
+    download_assignment_summary(session, info, &target_dir, &pretty_full).await?;
     Ok(target_dir)
 }
 

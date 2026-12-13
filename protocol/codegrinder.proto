@@ -191,6 +191,7 @@ message AssignmentListItem {
   string assignment_title = 11;
   double assignment_score = 12;
   string prerequisite_problem_set_id = 13;
+  google.protobuf.Timestamp last_activity_at = 14; // Latest saved work for student inspection.
 }
 
 // Response for ListAssignments
@@ -286,6 +287,8 @@ message AssignmentProblemProgress {
   int64 first_step_number = 4;
   int64 last_step_number = 5;
   bool completed = 6;
+  double problem_score = 7;
+  string step_note = 8; // Note for current_step_number.
 }
 
 // Response for GetAssignment
