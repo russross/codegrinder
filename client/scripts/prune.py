@@ -46,7 +46,7 @@ def main() -> int:
     try:
         if sys.argv[1:] not in ([], ["--vm-only"]):
             raise ValueError("usage: prune.py [--vm-only]")
-        prune(Path.cwd().parent / "dist/client" if Path.cwd().name in ("client", "vms") else Path.cwd(), bool(sys.argv[1:]))
+        prune(Path.cwd().parent / "mnt/client" if Path.cwd().name in ("client", "vms") else Path.cwd(), bool(sys.argv[1:]))
     except (OSError, ValueError) as error:
         print(f"VM client cleanup: {error}", file=sys.stderr)
         return 1

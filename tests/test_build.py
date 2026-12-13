@@ -128,9 +128,9 @@ class BuildTests(unittest.TestCase):
         self.write("legacyweb/scripts/app.ts", "second")
         self.make("legacyweb")
         self.assertEqual(len(self.commands()), len(initial) + 6)
-        (self.root / "dist/web/scripts/app.js").unlink()
+        (self.root / "mnt/web/scripts/app.js").unlink()
         self.make("legacyweb")
-        self.assertTrue((self.root / "dist/web/scripts/app.js").exists())
+        self.assertTrue((self.root / "mnt/web/scripts/app.js").exists())
 
         # Missing generated imports are regenerated as a single grouped output.
         generated = self.root / "build/legacyweb/generated/google/protobuf/duration.ts"
@@ -146,7 +146,7 @@ class BuildTests(unittest.TestCase):
     def test_server_publication_is_atomic_and_preserved_by_mostlyclean(self) -> None:
         self.write("server/input.txt", "first executable")
         self.make("server")
-        binary = self.root / "dist/server/codegrinder"
+        binary = self.root / "mnt/server/codegrinder"
         self.assertTrue(os.access(binary, os.X_OK))
         timestamp = binary.stat().st_mtime_ns
         self.make("server")
@@ -166,12 +166,12 @@ class BuildTests(unittest.TestCase):
     def test_grind_static_assets_publish_to_the_download_directory(self) -> None:
         self.make("grind", "static-dist")
         for name in ("index.html", "update-grind"):
-            deployed = self.root / "dist/grind" / name
+            deployed = self.root / "mnt/grind" / name
             self.assertEqual(deployed.read_bytes(), (self.root / "grind" / name).read_bytes())
         self.make("grind", "mostlyclean")
-        self.assertTrue((self.root / "dist/grind/update-grind").exists())
+        self.assertTrue((self.root / "mnt/grind/update-grind").exists())
         self.make("grind", "clean-dist")
-        self.assertFalse((self.root / "dist/grind/update-grind").exists())
+        self.assertFalse((self.root / "mnt/grind/update-grind").exists())
 
     def test_upstream_sdk_make_targets(self) -> None:
         self.write("macos-minimal-sdk/src/usr/include/stdio.h", "header")
@@ -219,7 +219,7 @@ Path(f"build/{name}-rootfs.ext4").write_bytes(Path("guest/etc/inittab").read_byt
         self.vm_fixture()
         self.make(".", "vms")
         self.make("client", "-j4")
-        page = self.root / "dist/client/index.html"
+        page = self.root / "mnt/client/index.html"
         first = page.stat().st_mtime_ns
         commands = self.commands()
         self.make("client")
@@ -227,16 +227,16 @@ Path(f"build/{name}-rootfs.ext4").write_bytes(Path("guest/etc/inittab").read_byt
         self.assertEqual(page.stat().st_mtime_ns, first)
         self.write("client/style.css", "changed style")
         self.make("client")
-        self.assertEqual((self.root / "dist/client/style.css").read_text(), "changed style")
+        self.assertEqual((self.root / "mnt/client/style.css").read_text(), "changed style")
         self.assertEqual(page.stat().st_mtime_ns, first)
         self.write("client/extra.ts", "extra")
         self.make("client")
         (self.root / "client/extra.ts").unlink()
         self.make("client")
         self.assertFalse((self.root / "build/client/extra.ts").exists())
-        (self.root / "dist/client/app.js").unlink()
+        (self.root / "mnt/client/app.js").unlink()
         self.make("client")
-        self.assertTrue((self.root / "dist/client/app.js").exists())
+        self.assertTrue((self.root / "mnt/client/app.js").exists())
         (self.root / "build/client/google/protobuf/duration.ts").unlink()
         self.make("client")
         self.assertTrue((self.root / "build/client/google/protobuf/duration.ts").exists())
@@ -248,11 +248,11 @@ Path(f"build/{name}-rootfs.ext4").write_bytes(Path("guest/etc/inittab").read_byt
         c = self.root / "build/vms/build/c-rootfs.ext4"
         riscv = c.with_name("riscv-rootfs.ext4")
         self.make("vms", "c")
-        self.assertTrue((self.root / "dist/vms/c.cfg").exists())
+        self.assertTrue((self.root / "mnt/vms/c.cfg").exists())
         self.assertFalse(riscv.exists())
         c_timestamp = c.stat().st_mtime_ns
         self.make("vms", "riscv")
-        self.assertTrue((self.root / "dist/vms/riscv.cfg").exists())
+        self.assertTrue((self.root / "mnt/vms/riscv.cfg").exists())
         self.assertEqual(c.stat().st_mtime_ns, c_timestamp)
 
         # A new cross-build invalidates both images in the same Make invocation.
@@ -272,9 +272,9 @@ Path(f"build/{name}-rootfs.ext4").write_bytes(Path("guest/etc/inittab").read_byt
         assets = json.loads((self.root / "build/vms/build/assets.json").read_text())
         self.assertEqual(assets["c"]["configUrl"], "../vms/c.cfg")
         self.assertEqual(assets["c"]["runtimeUrl"], "../vms/riscbox-deadbeef/riscbox.js")
-        config = self.root / "dist/vms/c.cfg"
+        config = self.root / "mnt/vms/c.cfg"
         drive = config.parent / json.loads(config.read_text())["drive0"]["file"]
-        for path in (drive, config, self.root / "dist/vms/riscbox-deadbeef/riscbox.wasm"):
+        for path in (drive, config, self.root / "mnt/vms/riscbox-deadbeef/riscbox.wasm"):
             path.unlink()
             self.make("vms")
             self.assertTrue(path.exists(), str(path))
@@ -291,64 +291,64 @@ Path(f"build/{name}-rootfs.ext4").write_bytes(Path("guest/etc/inittab").read_byt
         self.vm_fixture()
         self.make(".", "vms")
         self.make("client")
-        page = self.root / "dist/client/index.html"
+        page = self.root / "mnt/client/index.html"
         inventory = (page.parent / ".published-assets.json").read_text()
-        self.write("dist/vms/c-drive-stale/blk.txt", "stale")
-        self.write("dist/client/app-stale.js", "stale")
+        self.write("mnt/vms/c-drive-stale/blk.txt", "stale")
+        self.write("mnt/client/app-stale.js", "stale")
         self.write("db/private", "private")
         self.make("vms", "mostlyclean")
         self.assertTrue((self.root / "build/client").exists())
-        self.assertTrue((self.root / "dist/client/app-stale.js").exists())
+        self.assertTrue((self.root / "mnt/client/app-stale.js").exists())
         self.make("client", "mostlyclean")
         self.make("client", "mostlyclean")
         self.assertFalse((self.root / "build/client").exists())
-        self.assertFalse((self.root / "dist/client/app-stale.js").exists())
-        self.assertFalse((self.root / "dist/vms/c-drive-stale").exists())
+        self.assertFalse((self.root / "mnt/client/app-stale.js").exists())
+        self.assertFalse((self.root / "mnt/vms/c-drive-stale").exists())
         for name in json.loads(inventory):
             self.assertTrue((page.parent / name).exists(), name)
         self.assertTrue((self.root / "build/downloads/riscbox-0.9.0.tar.gz").exists())
         self.make("client", "clean")
         self.assertFalse(page.exists())
-        self.assertFalse((self.root / "dist/vms").exists())
+        self.assertFalse((self.root / "mnt/vms").exists())
         self.assertEqual((self.root / "db/private").read_text(), "private")
 
     def test_cleanup_requires_inventory_for_existing_page(self) -> None:
-        self.write("dist/client/index.html", "existing page")
-        self.write("dist/client/app.js", "existing bundle")
+        self.write("mnt/client/index.html", "existing page")
+        self.write("mnt/client/app.js", "existing bundle")
         result = subprocess.run(["make", "-C", str(self.root / "client"), "mostlyclean"],
                                 text=True, capture_output=True, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("rebuild the VM client page", result.stderr)
-        self.assertTrue((self.root / "dist/client/app.js").exists())
+        self.assertTrue((self.root / "mnt/client/app.js").exists())
 
     def test_vm_cleanup_without_published_client(self) -> None:
-        self.write("dist/vms/c.cfg", "unpublished configuration")
-        self.write("dist/vms/c-drive-stale/blk.txt", "unpublished drive")
+        self.write("mnt/vms/c.cfg", "unpublished configuration")
+        self.write("mnt/vms/c-drive-stale/blk.txt", "unpublished drive")
         self.make("vms", "mostlyclean")
-        self.assertEqual(list((self.root / "dist/vms").iterdir()), [])
+        self.assertEqual(list((self.root / "mnt/vms").iterdir()), [])
 
     def test_root_cleanup_preserves_deployment_and_private_data(self) -> None:
         private = ("config.json", "db/codegrinder.db", "backup/database.gz")
         deployed = (
             "target/release/codegrinder", "target/release/grind",
-            "dist/server/codegrinder", "dist/grind/update-grind", "dist/grind/index.html",
+            "mnt/server/codegrinder", "mnt/grind/update-grind", "mnt/grind/index.html",
             "stepper/dist/stepper.linux_amd64", "stepper/dist/stepper.linux_riscv64",
-            "dist/grind/grind.linux_amd64", "dist/web/scripts/app.js", "dist/web/sw.js",
-            "dist/client/index.html", "dist/client/app.js",
-            "dist/vms/c.cfg", "dist/vms/c-drive-current/blk.txt",
-            "dist/vms/riscbox-current/riscbox.js",
+            "mnt/grind/grind.linux_amd64", "mnt/web/scripts/app.js", "mnt/web/sw.js",
+            "mnt/client/index.html", "mnt/client/app.js",
+            "mnt/vms/c.cfg", "mnt/vms/c-drive-current/blk.txt",
+            "mnt/vms/riscbox-current/riscbox.js",
         )
         intermediates = (
             "target/release/deps/library", "target/release/.fingerprint/package",
             "target/aarch64-unknown-linux-musl/release/grind", "target/.rustc_info.json",
             "target/riscv64gc-unknown-linux-musl/standalone-linux/stepper",
-            "stepper/dist/stepper.linux_riscv64.part", "dist/grind/grind.linux_amd64.part",
-            "dist/grind/index.html.part", "dist/grind/update-grind.part",
+            "stepper/dist/stepper.linux_riscv64.part", "mnt/grind/grind.linux_amd64.part",
+            "mnt/grind/index.html.part", "mnt/grind/update-grind.part",
             "build/legacyweb/generated/codegrinder.ts", "build/legacyweb/node_modules/package/file",
             "build/client/codegrinder.ts", "build/client/node_modules/package/file",
-            "build/vms/build/c-rootfs.ext4", "dist/vms/stale.cfg",
-            "dist/client/index.html.part", "dist/client/.published-assets.json.part",
-            "dist/vms/c-drive-stale/blk.txt", "dist/client/app-stale.js",
+            "build/vms/build/c-rootfs.ext4", "mnt/vms/stale.cfg",
+            "mnt/client/index.html.part", "mnt/client/.published-assets.json.part",
+            "mnt/vms/c-drive-stale/blk.txt", "mnt/client/app-stale.js",
             "macos-minimal-sdk/sysroot-macos-arm64/usr/lib/libSystem.B.dylib",
             "macos-minimal-sdk/sysroot-macos-x86_64/usr/lib/libSystem.B.dylib",
             "macos-minimal-sdk/download/archive", "macos-minimal-sdk/hello",
@@ -356,7 +356,7 @@ Path(f"build/{name}-rootfs.ext4").write_bytes(Path("guest/etc/inittab").read_byt
         )
         for name in (*private, *deployed, *intermediates):
             self.write(name, name)
-        self.write("dist/client/.published-assets.json", json.dumps([
+        self.write("mnt/client/.published-assets.json", json.dumps([
             "app.js", "../vms/c.cfg", "../vms/c-drive-current",
             "../vms/riscbox-current",
         ]))

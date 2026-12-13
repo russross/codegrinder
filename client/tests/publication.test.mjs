@@ -10,7 +10,7 @@ import test from "node:test";
 test("publication updates direct assets without rewriting unchanged HTML", async () => {
     const root = await mkdtemp(join(tmpdir(), "exam-publication-"));
     const directory = join(root, "build/client");
-    const deployed = join(root, "dist/client");
+    const deployed = join(root, "mnt/client");
     const publish = fileURLToPath(new URL("../scripts/publish.py", import.meta.url));
     const run = () => spawnSync("python3", [publish], { cwd: directory, encoding: "utf8" });
     try {

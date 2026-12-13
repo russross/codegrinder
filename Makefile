@@ -1,5 +1,5 @@
 ROOT_DIR := $(CURDIR)
-DIST_DIR ?= $(ROOT_DIR)/dist
+DIST_DIR ?= $(ROOT_DIR)/mnt
 MACOS_SDK_DIR ?= $(ROOT_DIR)/macos-minimal-sdk
 export DIST_DIR MACOS_SDK_DIR
 

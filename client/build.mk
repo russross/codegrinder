@@ -3,11 +3,11 @@ PROTO_OUTPUTS := codegrinder.ts codegrinder.client.ts google/protobuf/duration.t
 UI_SOURCES := $(filter-out $(PROTO_OUTPUTS) %.test.ts style.css,$(wildcard *.ts *.css)) tsconfig.json webpack.config.mjs
 VM_INPUTS := ../vms/build/assets.json ../vms/build/riscbox/riscbox.d.ts
 
-all: ../../dist/client/index.html
+all: ../../mnt/client/index.html
 	$(MAKE) -f build.mk compressed
 
 # Check source timestamps only after publication has finished replacing the assets.
-compressed: $(addprefix ../../dist/client/,app.js.br index.html.br style.css.br)
+compressed: $(addprefix ../../mnt/client/,app.js.br index.html.br style.css.br)
 proto: $(PROTO_OUTPUTS)
 
 # Inventories capture source edits and deletions without invalidating unchanged bundles.
@@ -36,14 +36,14 @@ build/ui/.built: node_modules/.installed $(VM_INPUTS) build/ui-inputs $(PROTO_OU
 	touch $@
 
 # Keep prior immutable assets for already-open tabs and cached entry pages.
-../../dist/client/index.html: build/ui/.built index.template.html style.css favicon.svg scripts/publish.py
+../../mnt/client/index.html: build/ui/.built index.template.html style.css favicon.svg scripts/publish.py
 	python3 scripts/publish.py
 
 # Recreate compressed variants when their source changes or the variant is missing.
-../../dist/client/%.br: ../../dist/client/%
+../../mnt/client/%.br: ../../mnt/client/%
 	brotli -f -k -o $@ $<
 
-../../dist/client/app.js ../../dist/client/style.css:
+../../mnt/client/app.js ../../mnt/client/style.css:
 
 check: node_modules/.installed $(PROTO_OUTPUTS) $(VM_INPUTS)
 	bun run --bun typecheck

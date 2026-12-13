@@ -11,7 +11,7 @@ import webpack from "webpack";
 import config from "./webpack.config.mjs";
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
-const deployment = path.resolve(directory, "../../dist");
+const deployment = path.resolve(directory, "../../mnt");
 
 test("Chromium verifies exam RPC integration, terminals, clipboard, and the real VM filesystem", { timeout: 360_000 }, async () => {
     const output = await mkdtemp(path.join(tmpdir(), "exam-browser-test-"));
@@ -36,9 +36,11 @@ test("Chromium verifies exam RPC integration, terminals, clipboard, and the real
             || /^\/app-[a-f0-9]+\.js$/.test(url.pathname)
             || /^\/[a-f0-9]+\.wasm$/.test(url.pathname);
         const entry = ["/index.html", "/app.js", "/style.css", "/favicon.svg"].includes(url.pathname);
-        const root = url.pathname.startsWith("/vms/") ? deployment
+        const vm = url.pathname.startsWith("/vms/");
+        const root = vm ? path.join(deployment, "vms")
             : entry ? path.join(deployment, "client") : generated ? output : directory;
-        const filename = path.resolve(root, `.${decodeURIComponent(url.pathname)}`);
+        const resource = vm ? url.pathname.slice("/vms".length) : url.pathname;
+        const filename = path.resolve(root, `.${decodeURIComponent(resource)}`);
         if (!filename.startsWith(`${root}/`)) { response.writeHead(403).end(); return; }
         try {
             const contents = await readFile(filename);

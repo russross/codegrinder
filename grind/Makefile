@@ -3,7 +3,7 @@ BINARY := grind
 include ../scripts/rust.mk
 
 ROOT_DIR := $(abspath ..)
-DIST_DIR ?= $(ROOT_DIR)/dist
+DIST_DIR ?= $(ROOT_DIR)/mnt
 MACOS_SDK_DIR ?= $(ROOT_DIR)/macos-minimal-sdk
 MACOS_AMD64_SDKROOT ?= $(MACOS_SDK_DIR)/sysroot-macos-x86_64
 MACOS_ARM64_SDKROOT ?= $(MACOS_SDK_DIR)/sysroot-macos-arm64

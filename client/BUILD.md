@@ -13,8 +13,8 @@ Source lives in `client/` and `vms/`. Builds stage source under root `build/`, w
 
 `make -C vms` prepares and publishes VM assets independently. QEMU for RISC-V, fakeroot, cpio, e2fsprogs, Brotli, and uv are required. Version-only files in `vms/` select upstream releases. Client builds and checks consume the existing VM asset manifest and Riscbox declarations without invoking the VM build. Missing outputs require an explicit VM build; changes to VM sources or pinned versions also require an explicit VM build before rebuilding the client.
 
-Deploy `dist/client/` and `dist/vms/` together. These directories contain deployment assets only. Serve the app at `/client/` and VM assets at `/vms/`. Caddy leaves stable files to the browser's default caching behavior and caches content-hashed assets immutably for one week. Preserve older immutable files during ordinary publication.
+Deploy `mnt/client/` and `mnt/vms/` together. These directories contain deployment assets only. Serve the app at `/client/` and VM assets at `/vms/`. Caddy leaves stable files to the browser's default caching behavior and caches content-hashed assets immutably for one week. Preserve older immutable files during ordinary publication.
 
 `make -C client mostlyclean` removes staged client and VM intermediates and prunes deployed files outside the current publication inventory. It preserves the current page and its active assets. Downloads remain cached. `clean` also removes deployment trees. Use incremental builds during development.
 
-SSHFS mounts require `-o no_contain_symlinks` for package, SDK, and VM release links. Fakeroot records image ownership without attempting real ownership changes in the mounted workspace.
+Keep package dependencies, SDK links and VM staging local. Only published files go through the SSHFS automount at `mnt/`.

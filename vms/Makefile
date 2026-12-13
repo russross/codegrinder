@@ -14,6 +14,6 @@ mostlyclean:
 	rm -rf ../build/vms
 
 clean:
-	rm -rf ../build/vms ../dist/vms
+	rm -rf ../build/vms ../mnt/vms
 
 .PHONY: all c riscv images mostlyclean clean

@@ -65,7 +65,7 @@ def prepare(version: str, names: list[str], *, config_only: bool) -> None:
                 "console": "virtio", "drive0": {"file": f"{drive}/blk.txt"},
                 "fs0": {"server": "workspace", "tag": "shared"},
             }
-            write_changed(Path("../../dist/vms") / filename, json.dumps(config, indent=2) + "\n")
+            write_changed(Path("../../mnt/vms") / filename, json.dumps(config, indent=2) + "\n")
             continue
 
         assets[name] = {

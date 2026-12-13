@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := all
 AMD64 := x86_64-unknown-linux-musl
 RISCV64 := riscv64gc-unknown-linux-musl
-DIST_DIR ?= $(abspath ../dist)
+DIST_DIR ?= $(abspath ../mnt)
 
 # Cargo tracks sources and flags; publication preserves unchanged output times.
 .PHONY: all build amd64 riscv64 riscv64-local check test test-only mostlyclean clean

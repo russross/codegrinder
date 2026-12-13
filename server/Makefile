@@ -4,7 +4,7 @@ DEPLOY_TARGET := x86_64-unknown-linux-musl
 BUILD_TARGET := install
 include ../scripts/rust.mk
 
-DIST_DIR ?= $(abspath ../dist)
+DIST_DIR ?= $(abspath ../mnt)
 
 # Publish atomically so a running service can retain its existing executable.
 install:

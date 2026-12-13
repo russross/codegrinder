@@ -64,9 +64,9 @@ build/riscbox.stamp: $(RISCBOX_ARCHIVE) build/riscbox-version scripts/unpack-rel
 	touch $@
 
 build/runtime.stamp: build/riscbox.stamp
-	mkdir -p ../../dist/vms
-	cp -R build/riscbox/riscbox-* ../../dist/vms/
-	sh ../../scripts/outputs.sh build/runtime-outputs.mk RUNTIME $@ $$(find ../../dist/vms/riscbox-* -type f | sort)
+	mkdir -p ../../mnt/vms
+	cp -R build/riscbox/riscbox-* ../../mnt/vms/
+	sh ../../scripts/outputs.sh build/runtime-outputs.mk RUNTIME $@ $$(find ../../mnt/vms/riscbox-* -type f | sort)
 	touch $@
 
 # Kernel and firmware are shared by every preparation boot.
@@ -107,22 +107,22 @@ build/split-settings: FORCE
 	@cmp -s $@.part $@ && rm $@.part || mv $@.part $@
 
 $(foreach image,$(IMAGES),build/$(image)-disk-name): build/%-disk-name: build/%-rootfs.ext4 build/riscbox.stamp build/split-settings
-	mkdir -p ../../dist/vms build/$*-split
+	mkdir -p ../../mnt/vms build/$*-split
 	uv run -q --script build/riscbox/splitimg.py $< build/$*-split '$(BLOCK_SIZE_KIB)' > $@.part
 	awk '{print "$*-" $$1}' $@.part > $@
-	mkdir -p ../../dist/vms/$$(cat $@)
-	cp -R build/$*-split/$$(awk '{print $$1}' $@.part)/. ../../dist/vms/$$(cat $@)/
+	mkdir -p ../../mnt/vms/$$(cat $@)
+	cp -R build/$*-split/$$(awk '{print $$1}' $@.part)/. ../../mnt/vms/$$(cat $@)/
 	rm -rf build/$*-split
 	rm $@.part
-	sh ../../scripts/outputs.sh build/$*-disk-outputs.mk DISK_$* $@ $$(find "../../dist/vms/$$(cat $@)" -type f | sort)
+	sh ../../scripts/outputs.sh build/$*-disk-outputs.mk DISK_$* $@ $$(find "../../mnt/vms/$$(cat $@)" -type f | sort)
 	touch $@
 
 # Publish the selected configuration without preparing the sibling image.
-$(foreach image,$(IMAGES),build/$(image)-config.stamp): build/%-config.stamp: build/%-disk-name scripts/assets.py build/runtime.stamp ../../dist/vms/%.cfg
+$(foreach image,$(IMAGES),build/$(image)-config.stamp): build/%-config.stamp: build/%-disk-name scripts/assets.py build/runtime.stamp ../../mnt/vms/%.cfg
 	python3 scripts/assets.py --config-only '$(RISCBOX_VERSION)' '$*'
 	touch $@
 
-$(foreach image,$(IMAGES),../../dist/vms/$(image).cfg):
+$(foreach image,$(IMAGES),../../mnt/vms/$(image).cfg):
 
 build/assets.stamp: $(foreach image,$(IMAGES),build/$(image)-config.stamp) build/assets.json
 	python3 scripts/assets.py '$(RISCBOX_VERSION)' $(IMAGES)

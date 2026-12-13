@@ -6,7 +6,7 @@ import sys
 
 
 def publish() -> None:
-    destination = Path('../../dist/web')
+    destination = Path('../../mnt/web')
     destination.mkdir(parents=True, exist_ok=True)
     static = [Path(name) for name in ('index.html', 'styles.css', 'favicon.svg', 'local-runtimes.json', 'LICENSE')]
     bundles = sorted(path for path in Path('scripts').iterdir()

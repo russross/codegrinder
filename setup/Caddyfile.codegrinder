@@ -3,11 +3,9 @@ codegrinder.example.edu {
 		protocols tls1.3
 	}
 
-	root * /usr/share/codegrinder/dist
+	root * /usr/share/codegrinder
 
-	# Native server executables are private deployment assets.
-	@server_private path /server /server/*
-	respond @server_private 404
+	@public path /client /client/* /grind /grind/* /vms /vms/* /web /web/*
 
 	# Preserve existing installer and download links during the transition.
 	@grind_downloads path /grind.* /update-grind
@@ -44,11 +42,17 @@ codegrinder.example.edu {
 	header @vm_assets Cache-Control "public, max-age=604800, immutable"
 
 	@dynamic path /codegrinder.CodeGrinderService/* /lti/* /quiz/* /v2/version /version
-	reverse_proxy @dynamic h2c://127.0.0.1:1400 {
-		header_up X-Real-IP {remote_host}
+	handle @dynamic {
+		reverse_proxy h2c://127.0.0.1:1400 {
+			header_up X-Real-IP {remote_host}
+		}
 	}
-
-	file_server {
-		precompressed br
+	handle @public {
+		file_server {
+			precompressed br
+		}
+	}
+	handle {
+		respond 404
 	}
 }

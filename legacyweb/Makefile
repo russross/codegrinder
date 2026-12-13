@@ -9,6 +9,6 @@ mostlyclean:
 	rm -rf ../build/legacyweb
 
 clean: mostlyclean
-	rm -rf ../dist/web
+	rm -rf ../mnt/web
 
 .PHONY: all build proto check test test-browser mostlyclean clean
