@@ -1,7 +1,8 @@
+use crate::automatic_git::{Event, Snapshot};
 use crate::client::Session;
 use crate::config::{
-    ApiTrace, DotFile, ProblemInfo, assignment_ref_from_key, load_config, load_dotfile,
-    save_dotfile,
+    ApiTrace, DotFile, ProblemInfo, abbreviate_home, assignment_ref_from_key, load_config,
+    load_dotfile, save_dotfile,
 };
 use crate::error::{Result, fail};
 use crate::files::{update_files, workspace_file_map};
@@ -13,9 +14,11 @@ use crate::proto::codegrinder::{
     AssignmentDownloadStatus, AssignmentKey, AssignmentListItem, AssignmentListProblem,
     AssignmentProblemProgress, GetAssignmentResponse, WorkspaceFileState,
 };
-use std::collections::BTreeMap;
+use crate::student::sync_problem;
+use crate::workspace_checks::check_workspace;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tempfile::Builder;
 
 pub async fn command_list(extra: Vec<String>, trace: ApiTrace) -> Result<()> {
@@ -35,16 +38,16 @@ pub async fn command_list(extra: Vec<String>, trace: ApiTrace) -> Result<()> {
     Ok(())
 }
 
-pub async fn command_get(extra: Vec<String>, trace: ApiTrace) -> Result<()> {
+pub async fn command_sync(extra: Vec<String>, trace: ApiTrace) -> Result<()> {
     if !extra.is_empty() {
-        fail("usage: grind get")?;
+        fail("usage: grind sync")?;
     }
     let mut config = load_config()?;
     config.trace = trace;
     let mut session = Session::connect(config, trace).await?;
     let root_dir = session.config.workspace_root.clone();
     let items = sorted_assignment_items(session.list_assignments(Vec::new(), false).await?.items);
-    for item in items {
+    for item in &items {
         let Some(assignment) = item.assignment.clone() else {
             continue;
         };
@@ -59,7 +62,7 @@ pub async fn command_get(extra: Vec<String>, trace: ApiTrace) -> Result<()> {
                     course_directory(&item.course_name),
                     assignment.problem_set_id
                 );
-                println!(
+                eprintln!(
                     "warning: assignment {label} is waiting for {}; skipping",
                     item.prerequisite_problem_set_id
                 );
@@ -69,27 +72,72 @@ pub async fn command_get(extra: Vec<String>, trace: ApiTrace) -> Result<()> {
         }
         let target_dir =
             assignment_directory(&root_dir, &item.course_name, &assignment.problem_set_id);
-        let pretty_full = crate::config::abbreviate_home(&target_dir);
-        if target_dir.exists() {
-            let info = session.get_assignment(assignment).await?;
-            if let Some(warning) = existing_assignment_warning(&item, &target_dir, Some(&info)) {
-                println!("{warning}");
+        let pretty_full = abbreviate_home(&target_dir);
+        let info = session.get_assignment(assignment).await?;
+        if !target_dir.try_exists()? {
+            let downloaded =
+                download_assignment_summary(&mut session, &info, &target_dir, &pretty_full).await?;
+            println!("{pretty_full}: downloaded new problem set");
+            for (problem, paths) in info.problems.iter().zip(downloaded) {
+                Snapshot {
+                    dir: &problem_directory(&target_dir, &info, &problem.problem_id),
+                    problem: &problem.problem_id,
+                    step: problem.current_step_number,
+                    paths: &paths,
+                    removed: &BTreeSet::new(),
+                }
+                .record(
+                    session.config.automatic_git,
+                    &session.user.user_name,
+                    Event::Download(&target_dir),
+                );
             }
             continue;
         }
-        download_assignment(&mut session, assignment, &target_dir, &pretty_full).await?;
+        if let Some(warning) = existing_assignment_warning(item, &target_dir, Some(&info)) {
+            eprintln!("{warning}");
+            continue;
+        }
+        let key = validate_assignment_summary(&info)?;
+        for problem in &info.problems {
+            let dir = problem_directory(&target_dir, &info, &problem.problem_id);
+            if target_dir.is_symlink() || dir.is_symlink() {
+                eprintln!("warning: {} is a linked workspace; skipping", abbreviate_home(&dir));
+                continue;
+            }
+            let workspace = session
+                .get_workspace(
+                    key.clone(),
+                    problem.problem_id.clone(),
+                    problem.current_step_number,
+                    WorkspaceFileState::Current,
+                    true,
+                    false,
+                )
+                .await?;
+            let (report, paths, removed) = sync_problem(&dir, workspace, async |commit| {
+                session.save_workspace_commit(commit).await
+            })
+            .await?;
+            if !report.is_empty() {
+                println!("{}: {report}", abbreviate_home(&dir));
+            }
+            Snapshot {
+                dir: &dir,
+                problem: &problem.problem_id,
+                step: problem.current_step_number,
+                paths: &paths,
+                removed: &removed,
+            }
+            .record(session.config.automatic_git, &session.user.user_name, Event::Sync);
+        }
     }
+    check_workspace(&root_dir, &items, &session.user.user_id);
     Ok(())
 }
 
-pub async fn download_assignment(
-    session: &mut Session,
-    assignment: AssignmentKey,
-    root_dir: &Path,
-    pretty_full: &str,
-) -> Result<PathBuf> {
-    let info = session.get_assignment(assignment).await?;
-    download_assignment_summary(session, &info, root_dir, pretty_full).await
+fn problem_directory(root: &Path, info: &GetAssignmentResponse, id: &str) -> PathBuf {
+    if info.problems.len() == 1 { root.to_path_buf() } else { root.join(id) }
 }
 
 pub async fn download_assignment_to_root(
@@ -101,7 +149,7 @@ pub async fn download_assignment_to_root(
     let info = session.get_assignment(assignment).await?;
     let assignment = assignment_key_from_summary(&info)?;
     let target_dir = assignment_directory(root_dir, &info.course_name, &assignment.problem_set_id);
-    let pretty_full = crate::config::abbreviate_home(
+    let pretty_full = abbreviate_home(
         &PathBuf::from(pretty_root)
             .join(course_directory(&info.course_name))
             .join(&assignment.problem_set_id),
@@ -111,7 +159,8 @@ pub async fn download_assignment_to_root(
             "directory {pretty_full} already exists\ndelete it first if you want to re-download the assignment"
         ))?;
     }
-    download_assignment_summary(session, &info, &target_dir, &pretty_full).await
+    download_assignment_summary(session, &info, &target_dir, &pretty_full).await?;
+    Ok(target_dir)
 }
 
 pub async fn download_assignment_summary(
@@ -119,7 +168,7 @@ pub async fn download_assignment_summary(
     info: &GetAssignmentResponse,
     root_dir: &Path,
     pretty_full: &str,
-) -> Result<PathBuf> {
+) -> Result<Vec<BTreeSet<String>>> {
     validate_assignment_summary(info)?;
     match info.download_status() {
         AssignmentDownloadStatus::Available => {}
@@ -136,7 +185,7 @@ pub async fn download_assignment_summary(
         .prefix(&format!(".{}.", root_dir.file_name().unwrap_or_default().to_string_lossy()))
         .tempdir_in(parent)?;
     let staging_path = staging.path().to_path_buf();
-    let change_to = unpack_assignment(session, info, &staging_path, pretty_full).await?;
+    let downloaded = unpack_assignment(session, info, &staging_path).await?;
     if root_dir.exists() {
         fail(format!(
             "directory {pretty_full} already exists\ndelete it first if you want to re-download the assignment"
@@ -144,36 +193,20 @@ pub async fn download_assignment_summary(
     }
     fs::rename(&staging_path, root_dir)?;
     let _kept = staging.keep();
-    if change_to == staging_path {
-        Ok(root_dir.to_path_buf())
-    } else {
-        Ok(root_dir.join(change_to.strip_prefix(&staging_path).unwrap_or(Path::new(""))))
-    }
+    Ok(downloaded)
 }
 
 async fn unpack_assignment(
     session: &mut Session,
     info: &GetAssignmentResponse,
     root_dir: &Path,
-    pretty_full: &str,
-) -> Result<PathBuf> {
-    println!("unpacking problem set in {pretty_full}");
-    let total_problems = info.problems.len();
+) -> Result<Vec<BTreeSet<String>>> {
+    let mut downloaded = Vec::new();
     let mut infos = BTreeMap::new();
     let assignment = assignment_key_from_summary(info)?.clone();
     for problem in &info.problems {
         let problem_id = problem.problem_id.clone();
-        let target =
-            if total_problems == 1 { root_dir.to_path_buf() } else { root_dir.join(&problem_id) };
-        if total_problems > 1 {
-            if problem.current_step_number > 1 {
-                println!("unpacking problem {} step {}", problem_id, problem.current_step_number);
-            } else {
-                println!("unpacking problem {}", problem_id);
-            }
-        } else if problem.current_step_number > 1 {
-            println!("unpacking step {}", problem.current_step_number);
-        }
+        let target = problem_directory(root_dir, info, &problem_id);
         let workspace = session
             .get_workspace(
                 assignment.clone(),
@@ -187,6 +220,7 @@ async fn unpack_assignment(
         let mut files = workspace_file_map(&workspace.system_owned_files)?;
         files.extend(workspace_file_map(&workspace.student_owned_files)?);
         update_files(&target, &files, None, false)?;
+        downloaded.push(files.into_keys().collect());
         infos.insert(
             problem_id.clone(),
             ProblemInfo { problem_id, step: problem.current_step_number },
@@ -197,7 +231,7 @@ async fn unpack_assignment(
         problems: infos,
         path: root_dir.join(".grind"),
     })?;
-    Ok(root_dir.to_path_buf())
+    Ok(downloaded)
 }
 
 fn assignment_key_from_summary(info: &GetAssignmentResponse) -> Result<&AssignmentKey> {
@@ -215,6 +249,13 @@ fn validate_assignment_summary(info: &GetAssignmentResponse) -> Result<&Assignme
             "server returned assignment {}/{} without any problems",
             info.course_name, assignment.problem_set_id
         ));
+    }
+    for problem in &info.problems {
+        let mut parts = Path::new(&problem.problem_id).components();
+        if !matches!(parts.next(), Some(Component::Normal(id)) if id == problem.problem_id.as_str() && id != ".git")
+        {
+            return fail(format!("invalid problem directory {:?}", problem.problem_id));
+        }
     }
     Ok(assignment)
 }

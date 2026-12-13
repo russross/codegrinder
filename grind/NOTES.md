@@ -13,7 +13,7 @@ Before initializing Tokio or reading configuration, the executable checks the ba
 
 An assignment key is `(user_id, course_id, problem_set_id)`. `.grind` records that identity and each problem's ID/current step, without exposing the underlying problem's full step count. Workspace commands search the current directory and ancestors for `.grind`. A single-problem assignment uses the assignment root; a multi-problem assignment requires a concrete problem directory. Metadata locates work; it does not authorize access.
 
-Normal help exposes `version`, `upgrade`, `login`, `list`, `get`, `sync`, `grade`, `action`, and `reset`. Cached roles additionally expose instructor `student`, author `create`/`type`, instructor-or-author `solve`/`problem`, and admin commands including `problemtype`. Hidden commands remain invokable by name. Hidden `--api` and `--api-dump` affect traffic reporting, not semantics. The server enforces permission on every protected operation.
+Normal help exposes `version`, `upgrade`, `login`, `list`, `sync`, `grade`, `action`, and `reset`. Cached roles additionally expose instructor `student`, author `create`/`type`, instructor-or-author `solve`/`problem`, and admin commands including `problemtype`. Hidden commands remain invokable by name. Hidden `--api` and `--api-dump` affect traffic reporting, not semantics. The server enforces permission on every protected operation.
 
 Normalize workspace paths before filesystem access. Server paths must resolve to relative files in the target workspace, and the server independently validates submitted paths. Binary contents remain bytes; text diagnostics must not rewrite contents.
 
@@ -38,9 +38,9 @@ Below the required version, attempt executable `update-grind` from `PATH` when a
 List and download
 -----------------
 
-`grind list` takes no arguments and calls `ListAssignments` with no search terms and no student context. Sort for presentation, retain per-course headings, and print Canvas assignment titles, aligned integer completion percentages from server scores, and configured paths abbreviated with `~` where applicable. Do not number assignments. Empty results explain that assignments must first be launched from Canvas.
+`grind list` takes no arguments and calls `ListAssignments` with no search terms and no student context. Sort for presentation, retain per-course headings, and print aligned integer completion percentages from server scores, paths abbreviated with `~` and padded to the longest displayed path, then Canvas assignment titles. Do not number assignments. Empty results explain that assignments must first be launched from Canvas.
 
-1. `grind get` takes no arguments and lists assignments through the same endpoint. Select only the authenticated user's available assignments; do not recompute time policy. Warn and skip prerequisite-blocked assignments.
+1. `grind sync` takes no arguments and lists assignments through the same endpoint. Select only the authenticated user's available assignments; do not recompute time policy. Warn and skip prerequisite-blocked assignments.
 2. Target `$workspace_root/$course_directory/$problem_set_id`. Fetch `GetAssignment` to validate the summary and obtain current per-problem steps. Existing matching `.grind` identity and progress mean the download is already present. An existing mismatched, incomplete, or unmanaged directory is reported and left in place, not overwritten or silently accepted as complete.
 3. Create a temporary sibling of the final assignment directory. For every problem fetch `GetWorkspace(CURRENT)` with contents, without solutions, and write both owned file maps into the single-problem root or multi-problem subdirectory.
 4. Write complete `.grind` metadata into staging only after gathering the assignment. Rename staging to the final target after all files and metadata succeed. Recheck target existence before publication.
@@ -49,12 +49,20 @@ List and download
 The server rechecks availability for workspace reads. `unlock_at` and prerequisites can prevent download; `lock_at` cannot. The client must use server slice bounds and progress instead of inferring completion from directory names or total underlying steps.
 
 
+Automatic Git history
+---------------------
+
+*   `automatic_git` accepts `course`, `problem_set` (persisted default), `problem` or `none`. Only new student downloads during sync can initialize repositories. Reuse enclosing worktrees. Exclude .grind in new repositories and never add it. Disable all Git mutations with `none` while retaining workspace reports.
+*   Commit per problem from explicit canonical paths, including ignored files and deletions made by sync or step advancement. Preserve unrelated staged changes. Use configured identity with per-command fallback to the display name and a synthetic email.
+*   Record initial downloads, grade results and step starts even with identical content. Record changed syncs and actions, and resets that rewrote files. Skip solve and temporary instructor downloads. Warn and skip unsafe Git operations without blocking assignment work. Prefix each Git action report with the repository directory.
+
+
 Gathering a submission
 ----------------------
 
-For sync, grade, and action, resolve the current problem and fetch its `CURRENT` workspace at the local metadata step. Refresh system-owned files on disk. Build the commit only from official student paths, reading current local bytes rather than uploading the whole tree. Unknown local artifacts never become submitted student files.
+Sync visits each problem in the configured workspace that matches an available assignment. Grade and action resolve one problem from the working directory. For each selected problem, fetch its `CURRENT` workspace at the local metadata step. Refresh system-owned files on disk. Build the commit only from official student paths, reading current local bytes rather than uploading the whole tree. Unknown local artifacts never become submitted student files.
 
-Grade and action require every expected student file to exist and report missing paths before submission. Sync instead uses the current server bytes for missing student files, then restores those files locally after a successful save. This distinction prevents sync from silently deleting missing official work while keeping execution inputs explicit.
+Grade and action require every expected student file to exist and report missing paths before submission. Sync instead uses the current server bytes for missing student files, then restores those files locally after any required save. This distinction prevents sync from silently deleting missing official work while keeping execution inputs explicit.
 
 Workspace commits carry the assignment key, problem, step, files, note, and timestamps. Execution requests carry assignment identity and editable files; actor identity and timestamps come from the server. Preserve the assignment owner during instructor inspection; never turn inspection into an owner save.
 
@@ -62,14 +70,18 @@ Workspace commits carry the assignment key, problem, step, files, note, and time
 Sync
 ----
 
-1. `grind sync` takes no arguments, gathers the current official student snapshot, and calls `SaveWorkspaceCommit` with empty action and note `grind sync`.
+1. `grind sync` takes no arguments, downloads missing sets, visits every problem in matching sets and only for changed student bytes calls `SaveWorkspaceCommit` with empty action and note `grind sync`.
 2. Receive the save status; do not route sync through runtime preparation. The TA saves owner files and metadata without accepting grading fields or creating a signed bundle.
-3. After saving, restore missing student files from the gathered fallback and remove files outside the official system/student path set. Prune empty directories while preserving `.git` directories and their contents.
-4. Print `problem {problem_id} step {step} synced` after the local update/cleanup succeeds. A local cleanup failure after server persistence does not undo that persistence.
+3. Even without a save, restore missing student files from the gathered fallback and remove files outside the official system/student path set. Prune empty directories while preserving `.git` directories and their contents.
+4. Print one directory-prefixed line per new set or changed problem. Use `downloaded new problem set` or join applicable fields with semicolons in order of save, system file updates, student file restorations and cleanup. Unchanged problems produce no output.
+
+Sync skips linked assignment and problem directories, rejects links on official file paths, and removes extra links without traversing their targets. Warnings about skipped assignments go to stderr.
+
+After sync, report unexpected immediate entries in course and multi-problem set directories without removing them. Use all listed owner assignments including unavailable sets. Ignore `.git` and `.gitignore` at both levels and the managed `.grind` file in problem set roots.
+
+Check local Git status only at course, problem set and multi-problem child roots with a `.git` directory. Report `PATH: LEVEL has uncommitted changes` for staged, unstaged or untracked files. A singleton counts once as a problem set. Skip missing Git and ignore upstream status.
 
 Locked owner assignments still save and retain both system/student files during cleanup. All owner saves remain subject to server step sequencing.
-
-Audit caveat: the current command does not inspect `save_status` before cleanup and its `synced` message. An authorized non-owner can therefore receive that message even though the server correctly refused persistence. Treat the response status as the persistence authority, not that message.
 
 
 Grade
@@ -120,6 +132,8 @@ Create or update authored work
 3. Send the draft to `RunAuthorProblem` with explicit create/update intent. The server classifies solution/system files, derives cumulative ownership, validates continuity, and retains trusted runtime snapshots; the CLI must not reconstruct those policies.
 4. Consume step-tagged output and validation reports. Suppress successful validation transcripts and replay failing reports/transcripts. The server requires every step to pass with score `1.0` before atomically saving prepared material; the CLI sends no result bundles and makes no separate save call.
 5. Report success only after the final save. A validation failure leaves no newly saved problem. A final save failure can occur after all validations have passed, including an existence or assigned-shape conflict.
+
+Type-owned `.gitignore` rules apply to author uploads through the server overlay. Match generated directories by their contents (for example `/target/**`) because the server checks file paths individually. Keep fixture paths visible. In particular, `rustinout` can supply `Cargo.lock` and `python3inout` can supply `database.db`.
 
 `--update` requires an existing problem and preserves the shape of assigned problems. Default create requires absence and also creates the same-ID default problem set. Do not add a separate existence preflight to predict the final save outcome.
 

@@ -96,15 +96,23 @@ For the web interfaces under `client/` and `legacyweb`:
 - The config file is TOML and is created on login.
 - Login updates the session key, server URL, and cached role flags returned by `Hello`; preserve user-editable settings such as workspace root when the file already exists.
 - The workspace root setting controls where per-course assignment directories are created. Default it to `$HOME` and explicitly write that default to the config file.
-- `grind get` has no assignment selector or directory override; it always uses the configured workspace root. Students who want a different root edit the config file by hand.
+- `grind sync` has no assignment selector or directory override; it always uses the configured workspace root. Students who want a different root edit the config file by hand.
 - Cached role flags are optional TOML boolean lines. Omit `is_instructor`, `is_author`, and `is_admin` when false; missing means `false`.
+
+Automatic Git history
+---------------------
+
+*   `automatic_git` accepts `course`, `problem_set` (persisted default), `problem` or `none`. Only new student downloads during sync can initialize repositories. Reuse enclosing worktrees. Exclude .grind in new repositories and never add it. Disable all Git mutations with `none` while retaining workspace reports.
+*   Commit per problem from explicit canonical paths, including ignored files and deletions made by sync or step advancement. Preserve unrelated staged changes. Use configured identity with per-command fallback to the display name and a synthetic email.
+*   Record initial downloads, grade results and step starts even with identical content. Record changed syncs and actions, and resets that rewrote files. Skip solve and temporary instructor downloads. Warn and skip unsafe Git operations without blocking assignment work. Prefix each Git action report with the repository directory.
+
 
 # `grind` Command Semantics
 
 - Invocation with an original `argv[0]` basename of `stepper` runs the embedded transcript runner before client configuration or Tokio initialization and returns its exit status. Other invocation names use the grind command interface.
 
 - The `grind` command surface is the contract. Every command should be described here before its behavior is changed.
-- Student-visible commands are `version`, `upgrade`, `login`, `list`, `get`, `sync`, `grade`, `action`, and `reset`.
+- Student-visible commands are `version`, `upgrade`, `login`, `list`, `sync`, `grade`, `action`, and `reset`.
 - Cached instructor visibility additionally shows `student` in help.
 - Cached author visibility additionally shows `create` and `type` in help.
 - Cached admin visibility additionally shows admin-only commands, including `problemtype`, in help. The server must enforce admin permissions for every admin RPC.
@@ -146,7 +154,7 @@ For the web interfaces under `client/` and `legacyweb`:
 - The server owns assignment visibility, ordering-independent content, availability status, due dates, and user authorization.
 - Some assignments may be hidden from the student by the server when their IP address is filtered, but instructors see all assignments for the courses where they are instructors
 - `grind` sorts the returned assignment items for presentation only; sorting must not change which assignments exist or which are downloadable.
-- `grind` keeps per-course headers, then displays each assignment with the Canvas assignment title, aligned integer completion percentage from the server assignment score, and the configured workspace path using `~` for the home directory when applicable.
+- `grind` keeps per-course headers, then displays each assignment with aligned integer completion percentage, configured workspace path abbreviated with `~` and padded to the longest displayed path, then Canvas title.
 - Per-assignment `grind list` output must not include numbered list prefixes.
 - If no assignments are returned, `grind` explains that assignments must be launched from Canvas before command-line access.
 
@@ -165,9 +173,9 @@ For the web interfaces under `client/` and `legacyweb`:
 - `lock_at` and `unlock_at` do not apply to instructors for the course.
 
 
-# `grind get`
+# `grind sync`
 
-- `grind get` downloads all currently available assignments owned by the logged-in user into the configured workspace root.
+- `grind sync` downloads all currently available assignments owned by the logged-in user into the configured workspace root.
 - `grind` must use `ListAssignments` download status to decide which assignments to attempt; it must not reimplement `unlock_at` policy.
 - `GetAssignment` must also report assignment download status so assignment summaries and workspace download use one server-owned availability concept.
 - The server must enforce download availability again in `GetWorkspace`; list filtering is not a security boundary.
@@ -175,19 +183,17 @@ For the web interfaces under `client/` and `legacyweb`:
 - Downloads must stage into a temporary sibling directory and rename into place only after all files and `.grind` metadata are written.
 - A partially downloaded assignment directory without valid `.grind` metadata must not be treated as a completed assignment.
 - `.grind` is TOML. It records assignment identity and per-problem `problem_id` and current `step`; assignment progress does not expose full problem `total_steps`.
-- Existing assignment directories are skipped only when `.grind` assignment identity and problem metadata match the server's current assignment summary.
+- Sync every problem in existing directories only when `.grind` assignment identity and problem metadata match the server's current assignment summary.
 - Workspace file state has three current meanings: unspecified/missing request state, current saved/student state, and step-start reset state.
 - `WORKSPACE_FILE_STATE_UNSPECIFIED` means the caller omitted a required choice and `GetWorkspace` must reject it.
 - `GetWorkspace` must reject unspecified and unknown file-state enum values.
 - Workspace paths returned by the server and written by `grind` must be relative, normalized, and must not contain absolute paths, `.` components, `..` components, or backslashes.
-- `lock_at` does not prevent `grind get`; only `unlock_at` controls download availability, and only for students.
-- `grind get` skips `ASSIGNMENT_DOWNLOAD_STATUS_PREREQ_NOT_READY` assignments and prints a warning that the prerequisite assignment is not ready.
-
-# `grind sync`
+- `lock_at` does not prevent `grind sync`; only `unlock_at` controls download availability, and only for students.
+- `grind sync` skips `ASSIGNMENT_DOWNLOAD_STATUS_PREREQ_NOT_READY` assignments and prints a warning that the prerequisite assignment is not ready.
 
 - `grind sync` has no arguments.
-- `grind` must resolve the current problem from `.grind`, fetch `GetWorkspace` with `WORKSPACE_FILE_STATE_CURRENT`, refresh system-owned files, and submit only student-owned files.
-- `grind sync` must call `SaveWorkspaceCommit`, not `SaveUngradedCommit`; sync is persistence only and must not receive or create a signed daycare runtime bundle.
+- `grind` must validate each assignment against `.grind`, warn and skip mismatches, and for each problem fetch `GetWorkspace` with `WORKSPACE_FILE_STATE_CURRENT`, refresh system-owned files, and submit only student-owned files.
+- `grind sync` must call `SaveWorkspaceCommit` only when local student bytes differ from CURRENT, not `SaveUngradedCommit`; sync is persistence only and must not receive or create a signed daycare runtime bundle.
 - The submitted `Commit` must have empty `action` and note `grind sync`.
 - `SaveWorkspaceCommit` must reject non-empty `action`.
 - `SaveWorkspaceCommit` must ignore transcript, report-card, and score fields. It saves files, note, and timestamps only.
@@ -195,9 +201,11 @@ For the web interfaces under `client/` and `legacyweb`:
 - After `lock_at`, sync still persists owner files. This does not apply to instructors, who are unaffected by `lock_at` and `unlock_at`.
 - Non-owner saves must not persist files and must not silently become owner saves.
 - Submitted commit paths must be normalized server-side and must be student-owned paths from the problem-step solution whitelist.
-- On saved sync, `grind` prints `problem {problem_id} step {step} synced`.
-- After saving, `grind sync` removes local files outside the official workspace path set for the current problem step and prunes empty directories.
+- Print `PATH: downloaded new problem set` after publication. For each changed problem print its directory and semicolon-separated applicable fields `saved to server`, `updated FILES` (system), `restored FILES` (missing student files from CURRENT), `deleted extra files`. Unchanged problems are silent.
+- Even without a save, `grind sync` removes local files outside the official workspace path set for the current problem step and prunes empty directories.
 - Sync cleanup must preserve `.git` directories and their contents.
+- After sync, report unexpected immediate entries in course and multi-problem set directories without removing them. Use all listed owner assignments including unavailable sets. Ignore `.git` and `.gitignore` at both levels and the managed `.grind` file in problem set roots.
+- Check local Git status only at course, problem set and multi-problem child roots with a `.git` directory. Report `PATH: LEVEL has uncommitted changes` for staged, unstaged or untracked files. A singleton counts once as a problem set. Skip missing Git and ignore upstream status.
 - The cleanup phase must preserve current system-owned and student-owned files even when the assignment is locked.
 
 # Commit Step Sequencing
@@ -340,7 +348,7 @@ For the web interfaces under `client/` and `legacyweb`:
 - The server owns which student assignments are visible to the instructor and returns the student context needed for presentation.
 - `grind` prints sorted matching assignments grouped by student. If matches cover more than one user, it must fail and ask for narrower terms.
 - If matches cover exactly one user, `grind` downloads the most recent matching assignment into a private temporary directory under `/tmp`, opens an interactive shell in that workspace, and deletes the temporary directory after the shell exits.
-- Student downloads use the same `GetAssignment` and `GetWorkspace` download semantics as `grind get`, including server-side availability enforcement.
+- Student downloads use the same `GetAssignment` and `GetWorkspace` download semantics as `grind sync`, including server-side availability enforcement.
 - `grind student` must not save commits, run daycare, mutate the student's server state, or write into the instructor's configured workspace root.
 
 # `grind solve`

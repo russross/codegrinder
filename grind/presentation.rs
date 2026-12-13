@@ -40,10 +40,11 @@ pub fn sorted_student_assignment_items(
 }
 
 pub fn print_assignment_list(items: &[AssignmentListItem], workspace_root: &Path) {
-    let titles: Vec<String> = items.iter().map(assignment_title).collect();
-    let longest_title = titles.iter().map(String::len).max().unwrap_or(0);
+    let paths: Vec<_> =
+        items.iter().map(|item| pretty_assignment_path(workspace_root, item)).collect();
+    let width = paths.iter().map(|path| path.chars().count()).max().unwrap_or(0);
     let mut current_course_id = String::new();
-    for (item, title) in items.iter().zip(titles.iter()) {
+    for (item, path) in items.iter().zip(paths) {
         let assignment = item.assignment.as_ref();
         let course_id = assignment.map_or("", |assignment| assignment.course_id.as_str());
         if course_id != current_course_id {
@@ -55,13 +56,13 @@ pub fn print_assignment_list(items: &[AssignmentListItem], workspace_root: &Path
             println!("{}", "-".repeat(item.course_name.len()));
         }
         let percent = (item.assignment_score * 100.0).round() as i64;
-        let pretty_path = pretty_assignment_path(workspace_root, item);
+        let title = assignment_title(item);
         let suffix = if item.download_status() == AssignmentDownloadStatus::PrereqNotReady {
             format!(" waiting for {}", item.prerequisite_problem_set_id)
         } else {
             String::new()
         };
-        println!("{title:<longest_title$}  {percent:>3}% ({pretty_path}){suffix}");
+        println!("{percent:>3}%  {path:<width$}  {title}{suffix}");
     }
 }
 

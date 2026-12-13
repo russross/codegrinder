@@ -51,13 +51,18 @@ def require_score(problem_set_id: str, expected: float) -> None:
 def recover_deleted_assignment(assignment_dir: Path, env: dict[str, str]) -> None:
     shutil.rmtree(assignment_dir)
     require(not assignment_dir.exists(), f"{assignment_dir} was not deleted")
-    run(["grind", "get"], env=env)
+    result = run(["grind", "sync"], env=env)
+    require(
+        f"/{assignment_dir.name}: downloaded new problem set" in result.stdout
+        and "unpacking" not in result.stdout,
+        "sync did not report the fresh download",
+    )
     require(assignment_dir.is_dir(), f"{assignment_dir} was not recreated")
 
 
 def run_riscv_single_flow(env: dict[str, str]) -> None:
     run(["grind", "list"], env=env)
-    run(["grind", "get"], env=env)
+    run(["grind", "sync"], env=env)
     assignment_dir = WORKSPACE_DIR / RISC_SINGLE_ID
     require(assignment_dir.is_dir(), f"{assignment_dir} was not downloaded")
     run_expect_failure(["make", "-C", str(assignment_dir)], env=env)
@@ -66,9 +71,10 @@ def run_riscv_single_flow(env: dict[str, str]) -> None:
 
     (assignment_dir / "fixture_single.s").unlink()
     run_expect_failure(["grind", "grade"], cwd=assignment_dir, env=env)
-    run(["grind", "sync"], cwd=assignment_dir, env=env)
+    result = run(["grind", "sync"], cwd=assignment_dir, env=env)
     require(
-        (assignment_dir / "fixture_single.s").is_file(),
+        f"/{RISC_SINGLE_ID}: restored fixture_single.s" in result.stdout
+        and (assignment_dir / "fixture_single.s").is_file(),
         "sync did not restore fixture_single.s",
     )
 
@@ -86,13 +92,13 @@ def run_riscv_single_flow(env: dict[str, str]) -> None:
     (assignment_dir / "junkdir").mkdir(exist_ok=True)
     (assignment_dir / "junkdir" / "junk.txt").write_text("junk\n", encoding="utf-8")
     (assignment_dir / ".git").mkdir(exist_ok=True)
-    (assignment_dir / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    (assignment_dir / ".git" / "sync-marker").write_text("keep\n", encoding="utf-8")
     run(["grind", "sync"], cwd=assignment_dir, env=env)
     require(not (assignment_dir / "junk.txt").exists(), "sync did not remove junk.txt")
     require(not (assignment_dir / "junkdir").exists(), "sync did not prune junkdir")
     require(
-        (assignment_dir / ".git" / "config").is_file(),
-        "sync did not preserve .git/config",
+        (assignment_dir / ".git" / "sync-marker").is_file(),
+        "sync did not preserve .git/sync-marker",
     )
 
     run(["grind", "solve"], cwd=assignment_dir, env=env)
@@ -106,7 +112,7 @@ def run_riscv_single_flow(env: dict[str, str]) -> None:
     require(
         (assignment_dir / "fixture_single.s").read_text(encoding="utf-8")
         == solved_fixture,
-        "grind get did not restore fixture-riscv-single after directory deletion",
+        "grind sync did not restore fixture-riscv-single after directory deletion",
     )
 
     from e2e_setup import update_assignment_lock
@@ -133,7 +139,7 @@ def run_riscv_single_flow(env: dict[str, str]) -> None:
 
 
 def run_smoke_problem_flows(env: dict[str, str]) -> None:
-    run(["grind", "get"], env=env)
+    run(["grind", "sync"], env=env)
     for smoke in SMOKE_PROBLEMS:
         assignment_dir = WORKSPACE_DIR / smoke.problem_id
         require(assignment_dir.is_dir(), f"{assignment_dir} was not downloaded")
@@ -156,7 +162,7 @@ def run_smoke_problem_flows(env: dict[str, str]) -> None:
 def run_followup_download_checks(env: dict[str, str]) -> None:
     run(["grind", "list"], env=env)
     require_download_status(RISC_SLICES_ID, 1)
-    run(["grind", "get"], env=env)
+    run(["grind", "sync"], env=env)
     require(
         (WORKSPACE_DIR / RISC_SINGLE_ID / ".grind").is_file(),
         "fixture-riscv-single was disturbed",
@@ -181,14 +187,15 @@ def run_followup_download_checks(env: dict[str, str]) -> None:
         not (WORKSPACE_DIR / f"{RISC_SLICES_ID}-3").exists(),
         "fixture-riscv-slices-3 downloaded before prerequisite",
     )
-    (WORKSPACE_DIR / C_STEPS_ID / "get-marker.txt").write_text(
-        "preserved\n", encoding="utf-8"
-    )
-    run(["grind", "get"], env=env)
+    marker = WORKSPACE_DIR / C_STEPS_ID / "extra.txt"
+    marker.write_text("extra\n", encoding="utf-8")
+    result = run(["grind", "sync"], env=env)
     require(
-        (WORKSPACE_DIR / C_STEPS_ID / "get-marker.txt").is_file(),
-        "grind get rewrote an existing valid assignment directory",
+        not marker.exists() and f"/{C_STEPS_ID}: deleted extra files" in result.stdout,
+        "sync did not clean the existing assignment",
     )
+    result = run(["grind", "sync"], env=env)
+    require(not result.stdout, "unchanged sync produced output")
 
 
 def run_c_steps_flow(env: dict[str, str]) -> None:
@@ -224,9 +231,10 @@ def run_c_steps_flow(env: dict[str, str]) -> None:
         run(["grind", "reset", filename], cwd=assignment_dir, env=env)
         require(path.read_bytes() == original, f"reset did not restore {filename}")
         path.write_text("broken\n", encoding="utf-8")
-        run(["grind", "sync"], cwd=assignment_dir, env=env)
+        result = run(["grind", "sync"], cwd=assignment_dir, env=env)
         require(
-            path.read_text(encoding="utf-8") == "broken\n",
+            f"/{C_STEPS_ID}: saved to server" in result.stdout
+            and path.read_text(encoding="utf-8") == "broken\n",
             f"sync did not persist {filename}",
         )
         run(["grind", "solve"], cwd=assignment_dir, env=env)
@@ -241,7 +249,11 @@ def run_c_steps_flow(env: dict[str, str]) -> None:
                 original_dotfile.replace("step = 3", "step = 1"), encoding="utf-8"
             )
             try:
-                run_expect_failure(["grind", "sync"], cwd=assignment_dir, env=env)
+                result = run(["grind", "sync"], cwd=assignment_dir, env=env)
+                require(
+                    "different problem metadata" in result.stderr,
+                    "sync did not warn about the stale step",
+                )
                 run_expect_failure(["grind", "grade"], cwd=assignment_dir, env=env)
                 require_score(C_STEPS_ID, 2.0 / 5.0)
             finally:
@@ -250,10 +262,10 @@ def run_c_steps_flow(env: dict[str, str]) -> None:
             require_current_step(assignment_dir, C_STEPS_ID, 3)
             require(
                 (assignment_dir / "fixture_three.c").is_file(),
-                "grind get did not restore fixture-c-steps after directory deletion",
+                "grind sync did not restore fixture-c-steps after directory deletion",
             )
     run(["grind", "list"], env=env)
-    run(["grind", "get"], env=env)
+    run(["grind", "sync"], env=env)
 
 
 def run_riscv_slices_flow(env: dict[str, str]) -> None:
@@ -266,7 +278,7 @@ def run_riscv_slices_flow(env: dict[str, str]) -> None:
     run(["make", "-C", str(slice1)], env=env)
     run(["grind", "grade"], cwd=slice1, env=env)
     require_current_step(slice1, RISC_SLICES_ID, 2)
-    run(["grind", "get"], env=env)
+    run(["grind", "sync"], env=env)
     require(
         not slice2.exists(),
         "fixture-riscv-slices-2 downloaded before slice 1 completed",
@@ -276,7 +288,7 @@ def run_riscv_slices_flow(env: dict[str, str]) -> None:
     run(["make", "-C", str(slice1)], env=env)
     run(["grind", "grade"], cwd=slice1, env=env)
     require_score(f"{RISC_SLICES_ID}-1", 1.0)
-    run(["grind", "get"], env=env)
+    run(["grind", "sync"], env=env)
     require(
         slice2.is_dir(),
         "fixture-riscv-slices-2 did not download after slice 1 completed",
@@ -296,7 +308,7 @@ def run_riscv_slices_flow(env: dict[str, str]) -> None:
     run(["make", "-C", str(slice2)], env=env)
     run(["grind", "grade"], cwd=slice2, env=env)
     require_score(f"{RISC_SLICES_ID}-2", 1.0)
-    run(["grind", "get"], env=env)
+    run(["grind", "sync"], env=env)
     require(
         slice3.is_dir(),
         "fixture-riscv-slices-3 did not download after slice 2 completed",
@@ -306,7 +318,7 @@ def run_riscv_slices_flow(env: dict[str, str]) -> None:
     require_current_step(slice2, RISC_SLICES_ID, 3)
     require(
         (slice2 / "value.s").is_file(),
-        "grind get did not restore fixture-riscv-slices-2 after directory deletion",
+        "grind sync did not restore fixture-riscv-slices-2 after directory deletion",
     )
     require(
         slice3.is_dir(), "fixture-riscv-slices-3 was disturbed while recovering slice 2"

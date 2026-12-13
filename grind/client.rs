@@ -244,6 +244,7 @@ impl Session {
 
 pub async fn login(host: &str, token: &str, trace: ApiTrace) -> Result<HelloResponse> {
     let config = Config {
+        automatic_git: Default::default(),
         host: host.to_string(),
         session_key: String::new(),
         workspace_root: crate::config::home_dir(),

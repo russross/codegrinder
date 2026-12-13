@@ -1,7 +1,8 @@
+use crate::automatic_git::{Event, Snapshot};
 use crate::client::Session;
 use crate::config::{
-    ApiTrace, DotFile, ProblemInfo, assignment_key_from_ref, find_dotfile, load_config,
-    save_dotfile,
+    ApiTrace, DotFile, ProblemInfo, abbreviate_home, assignment_key_from_ref, find_dotfile,
+    load_config, save_dotfile,
 };
 use crate::daycare::{commit_passed, run_assignment_action};
 use crate::error::{Result, fail};
@@ -11,7 +12,7 @@ use crate::files::{
 };
 use crate::proto::codegrinder::{
     AssignmentKey, Commit, CommitSaveStatus, GetWorkspaceResponse, RunAssignmentActionRequest,
-    WorkspaceFileState,
+    SaveWorkspaceCommitResponse, WorkspaceFileState,
 };
 use crate::transcript::dump_transcript;
 use prost_types::Timestamp;
@@ -25,23 +26,69 @@ pub struct StudentCommandContext {
     pub workspace: GetWorkspaceResponse,
     pub commit: Commit,
     pub dotfile: DotFile,
-    pub problem_dir: PathBuf,
     pub problem_info: ProblemInfo,
+    pub problem_dir: PathBuf,
     pub current_paths: BTreeSet<String>,
-    pub missing_student_files: BTreeMap<String, Vec<u8>>,
 }
 
-pub async fn command_sync(extra: Vec<String>, trace: ApiTrace) -> Result<()> {
-    if !extra.is_empty() {
-        fail("usage: grind sync")?;
+impl StudentCommandContext {
+    fn record(&self, session: &Session, event: Event<'_>) {
+        Snapshot {
+            dir: &self.problem_dir,
+            problem: &self.problem_info.problem_id,
+            step: self.problem_info.step,
+            paths: &self.current_paths,
+            removed: &BTreeSet::new(),
+        }
+        .record(session.config.automatic_git, &session.user.user_name, event);
     }
-    let mut session = connect(trace).await?;
-    let student = gather_student_context_for_sync(&mut session, Path::new(".")).await?;
-    save_current_student_files(&mut session, &student, "grind sync").await?;
-    update_files(&student.problem_dir, &student.missing_student_files, None, true)?;
-    clean_workspace_tree(&student.problem_dir, &workspace_official_paths(&student.workspace)?)?;
-    println!("problem {} step {} synced", student.workspace.problem_id, student.commit.step);
-    Ok(())
+}
+
+pub async fn sync_problem(
+    dir: &Path,
+    workspace: GetWorkspaceResponse,
+    save: impl AsyncFnOnce(Commit) -> Result<SaveWorkspaceCommitResponse>,
+) -> Result<(String, BTreeSet<String>, BTreeSet<String>)> {
+    let official = workspace_official_paths(&workspace)?;
+    for name in &official {
+        let path = dir.join(name);
+        if path.ancestors().take_while(|p| *p != dir).any(Path::is_symlink) {
+            return fail(format!("{}: linked workspace file {name}", abbreviate_home(dir)));
+        }
+    }
+    let updated = update_files(dir, &workspace.system_owned_files, None, false)?;
+    let mut students = workspace.student_owned_files;
+    let paths = students.keys().cloned().collect::<Vec<_>>();
+    let mut commit = build_commit_from_disk(
+        dir,
+        &paths,
+        &students,
+        workspace.assignment.unwrap_or_default(),
+        &workspace.problem_id,
+        workspace.step_number,
+    )?;
+    let mut fields = Vec::new();
+    if commit.files != students {
+        commit.note = "grind sync".to_owned();
+        let result = save(commit).await?;
+        if result.save_status != CommitSaveStatus::Saved as i32 {
+            return fail(format!("{}: server declined save", abbreviate_home(dir)));
+        }
+        fields.push("saved to server".to_owned());
+    }
+    if !updated.is_empty() {
+        fields.push(format!("updated {}", updated.join(", ")));
+    }
+    students.retain(|name, _| !dir.join(name).exists());
+    let restored = update_files(dir, &students, None, false)?;
+    if !restored.is_empty() {
+        fields.push(format!("restored {}", restored.join(", ")));
+    }
+    let cleanup = clean_workspace_tree(dir, &official)?;
+    if cleanup.changed {
+        fields.push("deleted extra files".to_owned());
+    }
+    Ok((fields.join("; "), official, cleanup.removed))
 }
 
 pub async fn command_grade(extra: Vec<String>, trace: ApiTrace) -> Result<()> {
@@ -65,7 +112,9 @@ pub async fn command_grade(extra: Vec<String>, trace: ApiTrace) -> Result<()> {
         .grade
         .as_ref()
         .ok_or_else(|| crate::error::CliError::Message("server returned no grade".to_owned()))?;
-    if commit_passed(saved_commit) {
+    let passed = commit_passed(saved_commit);
+    student.record(&session, Event::Grade(passed));
+    if passed {
         println!("step {} passed", saved_commit.step);
         if student.workspace.step_number >= student.workspace.last_step_number {
             println!("you have completed all steps for this problem");
@@ -85,10 +134,28 @@ pub async fn command_grade(extra: Vec<String>, trace: ApiTrace) -> Result<()> {
                 .await?;
             let mut files = workspace_file_map(&next_workspace.system_owned_files)?;
             files.extend(workspace_file_map(&next_workspace.student_owned_files)?);
-            update_files(&PathBuf::from("."), &files, Some(&student.current_paths), false)?;
+            let removed = student
+                .current_paths
+                .iter()
+                .filter(|p| !files.contains_key(*p) && student.problem_dir.join(p).is_file())
+                .cloned()
+                .collect();
+            update_files(&student.problem_dir, &files, Some(&student.current_paths), false)?;
             student.problem_info.step = next_step_number;
             update_dotfile_problem(&mut student.dotfile, &student.problem_info);
             save_dotfile(&student.dotfile)?;
+            Snapshot {
+                dir: &student.problem_dir,
+                problem: &student.problem_info.problem_id,
+                step: next_step_number,
+                paths: &files.into_keys().collect(),
+                removed: &removed,
+            }
+            .record(
+                session.config.automatic_git,
+                &session.user.user_name,
+                Event::Start,
+            );
         }
     } else {
         println!("  solution for step {} failed", saved_commit.step);
@@ -143,6 +210,7 @@ pub async fn command_action(action_args: Vec<String>, trace: ApiTrace) -> Result
         true,
     )
     .await?;
+    student.record(&session, Event::Action(&action));
     Ok(())
 }
 
@@ -197,7 +265,16 @@ pub async fn command_reset(reset_args: Vec<String>, trace: ApiTrace) -> Result<(
         println!("file {path} has been modified");
         files.remove(path);
     }
-    update_files(&problem_dir, &files, None, true)?;
+    if !update_files(&problem_dir, &files, None, true)?.is_empty() {
+        Snapshot {
+            dir: &problem_dir,
+            problem: &info.problem_id,
+            step: info.step,
+            paths: &workspace_official_paths(&workspace)?,
+            removed: &BTreeSet::new(),
+        }
+        .record(session.config.automatic_git, &session.user.user_name, Event::Reset);
+    }
     if modified_paths.is_empty() {
         println!("no student files have been modified since the beginning of this step");
     }
@@ -233,21 +310,6 @@ pub async fn gather_student_context(
     session: &mut Session,
     start: &Path,
 ) -> Result<StudentCommandContext> {
-    gather_student_context_inner(session, start, false).await
-}
-
-async fn gather_student_context_for_sync(
-    session: &mut Session,
-    start: &Path,
-) -> Result<StudentCommandContext> {
-    gather_student_context_inner(session, start, true).await
-}
-
-async fn gather_student_context_inner(
-    session: &mut Session,
-    start: &Path,
-    restore_missing_student_files: bool,
-) -> Result<StudentCommandContext> {
     let (dotfile, problem_dir, problem_id, info) = resolve_student_problem(start)?;
     let workspace = session
         .get_workspace(
@@ -266,32 +328,22 @@ async fn gather_student_context_inner(
         .keys()
         .map(|path| clean_relative_path(path).map(|clean| clean.as_posix()))
         .collect::<Result<Vec<_>>>()?;
-    let fallback_student_files = if restore_missing_student_files {
-        workspace_file_map(&workspace.student_owned_files)?
-    } else {
-        BTreeMap::new()
-    };
     let commit = build_commit_from_disk(
         &problem_dir,
         &student_owned_paths,
-        &fallback_student_files,
+        &BTreeMap::new(),
         workspace.assignment.clone().unwrap_or_default(),
         &workspace.problem_id,
         workspace.step_number,
     )?;
-    let missing_student_files = fallback_student_files
-        .into_iter()
-        .filter(|(path, _)| !problem_dir.join(Path::new(path)).exists())
-        .collect();
     let current_paths = workspace_official_paths(&workspace)?;
     Ok(StudentCommandContext {
         workspace,
         commit,
         dotfile,
-        problem_dir,
         problem_info: info,
+        problem_dir,
         current_paths,
-        missing_student_files,
     })
 }
 
@@ -352,21 +404,6 @@ fn action_request(
     }
 }
 
-async fn save_current_student_files(
-    session: &mut Session,
-    student: &StudentCommandContext,
-    note: &str,
-) -> Result<crate::proto::codegrinder::SaveWorkspaceCommitResponse> {
-    session.save_workspace_commit(commit_with_metadata(&student.commit, "", note)).await
-}
-
-fn commit_with_metadata(commit: &Commit, action: &str, note: &str) -> Commit {
-    let mut updated = commit.clone();
-    updated.action = action.to_string();
-    updated.note = note.to_string();
-    updated
-}
-
 fn reset_matches(
     requested: &str,
     exact_matches: &BTreeMap<String, BTreeSet<String>>,
@@ -403,4 +440,58 @@ async fn connect(trace: ApiTrace) -> Result<Session> {
     let mut config = load_config()?;
     config.trace = trace;
     Session::connect(config, trace).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sync_problem;
+    use crate::proto::codegrinder::{
+        CommitSaveStatus, GetWorkspaceResponse, SaveWorkspaceCommitResponse,
+    };
+    use std::collections::BTreeMap;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn sync_reports_only_changes_and_skips_redundant_saves() {
+        let root = tempdir().unwrap();
+        let dir = root.path();
+        let mut workspace = GetWorkspaceResponse {
+            system_owned_files: BTreeMap::from([
+                ("Makefile".into(), vec![1]),
+                ("test".into(), vec![2]),
+            ]),
+            student_owned_files: BTreeMap::from([("a".into(), vec![3]), ("b".into(), vec![4])]),
+            ..Default::default()
+        };
+        fs::write(dir.join("a"), [5]).unwrap();
+        fs::write(dir.join("test"), [0]).unwrap();
+        fs::create_dir(dir.join("empty")).unwrap();
+        let (report, _, _) = sync_problem(dir, workspace.clone(), async |commit| {
+            assert_eq!(commit.files["a"], [5]);
+            assert_eq!(commit.files["b"], [4]);
+            assert_eq!(commit.files.len(), 2);
+            assert_eq!(commit.note, "grind sync");
+            assert!(commit.action.is_empty());
+            Ok(SaveWorkspaceCommitResponse {
+                save_status: CommitSaveStatus::Saved as i32,
+                ..Default::default()
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            report,
+            "saved to server; updated Makefile, test; restored b; deleted extra files"
+        );
+        assert_eq!(fs::read(dir.join("b")).unwrap(), [4]);
+        workspace.student_owned_files.insert("a".into(), vec![5]);
+        let (report, _, _) =
+            sync_problem(dir, workspace.clone(), async |_| panic!("redundant save")).await.unwrap();
+        assert!(report.is_empty());
+        fs::remove_file(dir.join("a")).unwrap();
+        let (report, _, _) =
+            sync_problem(dir, workspace, async |_| panic!("restore saved")).await.unwrap();
+        assert_eq!(report, "restored a");
+    }
 }

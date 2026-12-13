@@ -64,7 +64,8 @@ pub fn update_files(
     files: &BTreeMap<String, Vec<u8>>,
     old_files: Option<&BTreeSet<String>>,
     chatty: bool,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let mut updated = Vec::new();
     for (name, contents) in files {
         let relative_path = clean_relative_path(name)?;
         let path = directory.join(relative_path.as_path());
@@ -76,6 +77,7 @@ pub fn update_files(
                 fs::create_dir_all(parent)?;
             }
             fs::write(path, contents)?;
+            updated.push(name.clone());
             continue;
         }
         if fs::read(&path)? != *contents {
@@ -83,6 +85,7 @@ pub fn update_files(
                 println!("updating file: {name}");
             }
             fs::write(path, contents)?;
+            updated.push(name.clone());
         }
     }
 
@@ -106,56 +109,52 @@ pub fn update_files(
             }
         }
     }
-    Ok(())
+    Ok(updated)
 }
 
-pub fn clean_workspace_tree(directory: &Path, official_paths: &BTreeSet<String>) -> Result<()> {
-    if !directory.exists() {
-        return Ok(());
-    }
-    let official: BTreeSet<PathBuf> = official_paths.iter().map(PathBuf::from).collect();
-    let mut paths = Vec::new();
-    for entry in walkdir(directory)? {
-        paths.push(entry);
-    }
-    paths.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-    for path in paths {
-        let rel = path.strip_prefix(directory).map_err(|error| {
-            crate::error::CliError::Io(format!("unable to inspect {}: {error}", path.display()))
-        })?;
-        if rel.components().any(|component| component.as_os_str() == ".git")
-            || rel.as_os_str() == ".grind"
-        {
-            continue;
-        }
-        if path.is_dir() {
-            let _ignored = fs::remove_dir(&path);
-            continue;
-        }
-        if official.contains(rel) {
-            continue;
-        }
-        println!("removing file: {}", rel.display());
-        fs::remove_file(&path)?;
-    }
-    Ok(())
+#[derive(Default)]
+pub struct Cleanup {
+    pub removed: BTreeSet<String>,
+    pub changed: bool,
 }
 
-fn walkdir(directory: &Path) -> Result<Vec<PathBuf>> {
-    fn visit(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-        for entry in fs::read_dir(path)? {
+pub fn clean_workspace_tree(
+    directory: &Path,
+    official_paths: &BTreeSet<String>,
+) -> Result<Cleanup> {
+    fn visit(
+        root: &Path,
+        dir: &Path,
+        official: &BTreeSet<PathBuf>,
+        cleanup: &mut Cleanup,
+    ) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
             let entry = entry?;
-            let child = entry.path();
-            out.push(child.clone());
-            if child.is_dir() {
-                visit(&child, out)?;
+            let path = entry.path();
+            let relative = path.strip_prefix(root).expect("entry below workspace root");
+            if entry.file_name() == ".git" || relative == Path::new(".grind") {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                visit(root, &path, official, cleanup)?;
+                cleanup.changed |= fs::remove_dir(path).is_ok();
+            } else if !official.contains(relative) {
+                fs::remove_file(&path)?;
+                if let Some(name) = relative.to_str() {
+                    cleanup.removed.insert(name.to_owned());
+                }
+                cleanup.changed = true;
             }
         }
         Ok(())
     }
-    let mut out = Vec::new();
-    visit(directory, &mut out)?;
-    Ok(out)
+    let mut cleanup = Cleanup::default();
+    if !directory.exists() {
+        return Ok(cleanup);
+    }
+    let official = official_paths.iter().map(PathBuf::from).collect();
+    visit(directory, directory, &official, &mut cleanup)?;
+    Ok(cleanup)
 }
 
 #[cfg(test)]
@@ -163,7 +162,21 @@ mod tests {
     use super::{clean_relative_path, clean_workspace_tree, update_files, workspace_file_map};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_does_not_follow_directory_links() {
+        let outside = tempdir().unwrap();
+        let dir = tempdir().unwrap();
+        fs::write(outside.path().join("keep"), "data").unwrap();
+        symlink(outside.path(), dir.path().join("extra")).unwrap();
+        assert!(clean_workspace_tree(dir.path(), &BTreeSet::new()).unwrap().changed);
+        assert!(outside.path().join("keep").exists());
+        assert!(!dir.path().join("extra").exists());
+    }
 
     #[test]
     fn clean_relative_path_rejects_non_workspace_paths() {

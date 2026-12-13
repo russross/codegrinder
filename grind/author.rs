@@ -51,6 +51,7 @@ pub async fn command_login(login_args: Vec<String>, trace: ApiTrace) -> Result<(
         .await
         .map_err(|error| CliError::Message(format!("failed to login: {error}")))?;
     let config = Config {
+        automatic_git: Default::default(),
         host,
         session_key: response.session_key.clone(),
         workspace_root: home_dir(),

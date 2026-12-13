@@ -44,11 +44,22 @@ pub struct Roles {
     pub is_admin: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomaticGit {
+    Course,
+    #[default]
+    ProblemSet,
+    Problem,
+    None,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub host: String,
     pub session_key: String,
     pub workspace_root: PathBuf,
+    pub automatic_git: AutomaticGit,
     pub roles: Roles,
     pub trace: ApiTrace,
     pub rpc_timeout: Duration,
@@ -90,6 +101,7 @@ struct RawConfig {
     session_key: String,
     #[serde(default = "home_string")]
     workspace_root: String,
+    automatic_git: Option<AutomaticGit>,
     #[serde(flatten)]
     roles: Roles,
 }
@@ -116,7 +128,14 @@ pub fn load_config() -> Result<Config> {
     }
 }
 
-pub fn load_config_or_default() -> Result<Config> {
+pub fn cached_roles() -> Roles {
+    fs::read_to_string(config_file())
+        .ok()
+        .and_then(|contents| toml::from_str(&contents).ok())
+        .unwrap_or_default()
+}
+
+fn load_config_or_default() -> Result<Config> {
     let path = config_file();
     if path.exists() {
         load_config_from_path(&path, ApiTrace::new(false, false))
@@ -125,6 +144,7 @@ pub fn load_config_or_default() -> Result<Config> {
             host: String::new(),
             session_key: String::new(),
             workspace_root: home_dir(),
+            automatic_git: AutomaticGit::default(),
             roles: Roles::default(),
             trace: ApiTrace::new(false, false),
             rpc_timeout: Duration::from_secs(DEFAULT_RPC_TIMEOUT_SECONDS),
@@ -138,7 +158,11 @@ pub fn load_config_from_path(path: &Path, trace: ApiTrace) -> Result<Config> {
     })?;
     let raw: RawConfig = toml::from_str(&contents)
         .map_err(|error| CliError::Toml(format!("invalid config {}: {error}", path.display())))?;
+    if raw.automatic_git.is_none() {
+        fs::write(path, format!("automatic_git = \"problem_set\"\n{contents}"))?;
+    }
     Ok(Config {
+        automatic_git: raw.automatic_git.unwrap_or_default(),
         host: raw.host,
         session_key: raw.session_key,
         workspace_root: expand_home(&raw.workspace_root),
@@ -152,6 +176,7 @@ pub fn write_login_config(config: &Config) -> Result<()> {
     let path = config_file();
     let existing = load_config_or_default()?;
     let raw = RawConfig {
+        automatic_git: Some(existing.automatic_git),
         host: config.host.clone(),
         session_key: config.session_key.clone(),
         workspace_root: existing.workspace_root.to_string_lossy().to_string(),
@@ -268,7 +293,8 @@ fn is_false(value: &bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ApiTrace, AssignmentRef, DotFile, ProblemInfo, load_config_from_path, save_dotfile,
+        ApiTrace, AssignmentRef, AutomaticGit, DotFile, ProblemInfo, load_config_from_path,
+        save_dotfile,
     };
     use std::collections::BTreeMap;
     use std::fs;
@@ -286,11 +312,35 @@ mod tests {
 
         let config = load_config_from_path(&path, ApiTrace::new(false, false)).expect("config");
 
+        assert_eq!(config.automatic_git, AutomaticGit::ProblemSet);
+        assert!(fs::read_to_string(&path).unwrap().contains("automatic_git = \"problem_set\""));
         assert_eq!(config.host, "example.edu");
         assert_eq!(config.session_key, "abc");
         assert!(!config.roles.is_author);
         assert!(!config.roles.is_instructor);
         assert!(!config.roles.is_admin);
+    }
+
+    #[test]
+    fn automatic_git_accepts_only_named_levels() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for (level, expected) in [
+            ("none", AutomaticGit::None),
+            ("problem_set", AutomaticGit::ProblemSet),
+            ("problem", AutomaticGit::Problem),
+            ("course", AutomaticGit::Course),
+        ] {
+            let source = format!("automatic_git = '{level}'\n# preserve settings\n");
+            fs::write(&path, &source).unwrap();
+            assert_eq!(
+                load_config_from_path(&path, ApiTrace::new(false, false)).unwrap().automatic_git,
+                expected
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        }
+        fs::write(&path, "automatic_git = 'auto'").unwrap();
+        assert!(load_config_from_path(&path, ApiTrace::new(false, false)).is_err());
     }
 
     #[test]

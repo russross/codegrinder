@@ -2,6 +2,7 @@ mod admin;
 mod assignment;
 mod author;
 mod author_config;
+mod automatic_git;
 mod client;
 mod config;
 mod daycare;
@@ -12,10 +13,11 @@ pub mod proto;
 mod student;
 mod transcript;
 mod version;
+mod workspace_checks;
 
 use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-use config::{Roles, load_config_or_default};
+use config::{Roles, cached_roles};
 use error::{CliError, Result};
 use std::env;
 use std::ffi::OsString;
@@ -59,10 +61,8 @@ enum Command {
     Login(LoginArgs),
     #[command(about = "list all of your active assignments")]
     List(ExtraArgs),
-    #[command(about = "download new assignments to the configured workspace root")]
-    Get(ExtraArgs),
     #[command(
-        about = "save your work, update local problem files, and remove files outside the official workspace set"
+        about = "download new assignments, save work, refresh files and delete extra files in all downloaded problems"
     )]
     Sync(ExtraArgs),
     #[command(about = "save your work and submit it for grading")]
@@ -220,7 +220,7 @@ fn main() -> ExitCode {
 }
 
 async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> {
-    let roles = load_config_or_default().map(|config| config.roles).unwrap_or_default();
+    let roles = cached_roles();
     let matches = match command_for_roles(roles).try_get_matches_from(argv) {
         Ok(matches) => matches,
         Err(error) => {
@@ -282,8 +282,7 @@ async fn dispatch(cli: Cli, roles: Roles) -> Result<()> {
         Some(Command::Upgrade) => client::command_upgrade().await,
         Some(Command::Login(args)) => author::command_login(args.login_args, trace).await,
         Some(Command::List(args)) => assignment::command_list(args.extra, trace).await,
-        Some(Command::Get(args)) => assignment::command_get(args.extra, trace).await,
-        Some(Command::Sync(args)) => student::command_sync(args.extra, trace).await,
+        Some(Command::Sync(args)) => assignment::command_sync(args.extra, trace).await,
         Some(Command::Grade(args)) => student::command_grade(args.extra, trace).await,
         Some(Command::Action(args)) => student::command_action(args.action_args, trace).await,
         Some(Command::Reset(args)) => student::command_reset(args.reset_args, trace).await,
