@@ -165,3 +165,11 @@ Validation
 3. Inspect deployment ELF machine types, interpreters, and shared-library requirements. Execute the amd64 artifact on Alpine and the RISC-V artifact in an exam guest. Validate the grind executable through a symlink named stepper as well as its ordinary version command.
 
 Tests cover byte-exact output, simultaneous streams, input phases, blocking child descriptors, partial-output timeouts, inherited pipes, literal arguments, report publication, executable launch failures, and descendant signal cleanup. XML tests cover invalid UTF-8, forbidden Unicode, controls, markup, arguments, and filenames. The embedding fixture checks repeated calls, symlink dispatch, restored umask and signals, and returned statuses after success, failure, invalid settings, and interruption. The shell reference is test data and may remain after the production shell runner is removed.
+
+
+Transcript credit
+-----------------
+
+Each transcript remains one equally weighted JUnit testcase. A failed transcript earns partial credit only for its completed prefix of nonempty output blocks following contiguous input lines. Each block combines stdout and stderr and has equal weight. Initial output still gates input delivery but earns no points. Extra output or a crash after a complete nonfinal block preserves that block. Failure always forfeits the final nonempty block, including on timeout or unsuccessful exit. Zero or one gradeable block therefore gives all-or-nothing scoring.
+
+Stepper writes an optional fractional `credit` attribute only for partial scores. Feedback, test counts and exit status still describe whole cases.

@@ -560,7 +560,7 @@ async fn run_action(
             )
             .await?;
             fail_report_for_exec_error(&mut report, bundle, command, err);
-            finalize_action(bundle, tx, transcript, report).await?;
+            finalize_action(bundle, tx, transcript, report, 0.0).await?;
             return Ok(());
         }
         ExecutionOutcome::Failed(err) => return Err(err),
@@ -571,6 +571,7 @@ async fn run_action(
         event("exit", Vec::new(), result.status, Vec::new(), String::new(), BTreeMap::new()),
     )
     .await?;
+    let mut partial_credit = 0.0;
     if bundle.parser == "xunit" {
         if result.status > 127 {
             fail_report(
@@ -578,7 +579,7 @@ async fn run_action(
                 format!("Crashed with exit status {} while running unit tests", result.status),
             );
         } else {
-            parse_xunit(
+            partial_credit = parse_xunit(
                 &mut report,
                 &read_report(container, bundle, result.status, deadline).await,
             );
@@ -637,7 +638,7 @@ async fn run_action(
             }
         }
     }
-    finalize_action(bundle, tx, transcript, report).await
+    finalize_action(bundle, tx, transcript, report, partial_credit).await
 }
 
 // Both futures remain owned here; a blocked event send cannot suspend execution supervision.
@@ -721,6 +722,7 @@ async fn finalize_action(
     tx: mpsc::Sender<Result<ExecutionUpdate, Status>>,
     transcript: TranscriptCapture,
     report: ReportCard,
+    partial_credit: f64,
 ) -> AppResult<()> {
     if transcript.discarded_events > 0 {
         record(
@@ -747,7 +749,7 @@ async fn finalize_action(
         }
         commit.transcript = transcript.events;
         commit.report_card = Some(report.clone());
-        commit.score = if report.passed { 1.0 } else { score_from_report(&report) };
+        commit.score = if report.passed { 1.0 } else { score_from_report(&report, partial_credit) };
         commit.updated_at = Some(timestamp(Utc::now()));
     }
     tx.send(Ok(ExecutionUpdate::Completed(Box::new(bundle.clone()))))
@@ -845,29 +847,30 @@ fn fail_report(report: &mut ReportCard, message: String) {
     report.note = message;
 }
 
-fn score_from_report(report: &ReportCard) -> f64 {
+fn score_from_report(report: &ReportCard, partial_credit: f64) -> f64 {
     if report.results.is_empty() {
         return 0.0;
     }
     let passed = report.results.iter().filter(|result| result.outcome == "passed").count();
-    passed as f64 / report.results.len() as f64
+    (passed as f64 + partial_credit) / report.results.len() as f64
 }
 
-fn parse_xunit(report: &mut ReportCard, xml: &[u8]) {
+fn parse_xunit(report: &mut ReportCard, xml: &[u8]) -> f64 {
     let Ok(text) = std::str::from_utf8(xml) else {
         fail_report(report, "error parsing unit test results: not UTF-8".to_owned());
-        return;
+        return 0.0;
     };
     let Ok(doc) = roxmltree::Document::parse(text) else {
         fail_report(report, "error parsing unit test results".to_owned());
-        return;
+        return 0.0;
     };
     let cases =
         doc.descendants().filter(|node| node.tag_name().name() == "testcase").collect::<Vec<_>>();
     if cases.is_empty() {
         fail_report(report, "No unit test results found".to_owned());
-        return;
+        return 0.0;
     }
+    let mut partial_credit = 0.0;
     for case in cases {
         let class_name = case.attribute("classname").unwrap_or("");
         let case_name = case.attribute("name").unwrap_or("");
@@ -881,6 +884,13 @@ fn parse_xunit(report: &mut ReportCard, xml: &[u8]) {
         });
         let failed =
             failure.is_some() || !matches!(case.attribute("status"), None | Some("" | "run"));
+        if failed
+            && let Some(credit) =
+                case.attribute("credit").and_then(|value| value.parse::<f64>().ok())
+            && (0.0..1.0).contains(&credit)
+        {
+            partial_credit += credit;
+        }
         let details = failure.and_then(|node| node.text()).unwrap_or("").to_owned();
         let context = failure_context(&details);
         report.results.push(ReportCardResult {
@@ -893,6 +903,7 @@ fn parse_xunit(report: &mut ReportCard, xml: &[u8]) {
     let passed = report.results.iter().filter(|result| result.outcome == "passed").count();
     report.passed = passed == report.results.len();
     report.note = format!("Passed {passed}/{} tests", report.results.len());
+    partial_credit
 }
 
 fn parse_check(report: &mut ReportCard, xml: &[u8]) {
@@ -1790,11 +1801,12 @@ mod tests {
         container.files.set(BTreeMap::new()).unwrap();
         let bundle = RuntimeBundle::default();
         let bytes = read_report(&container, &bundle, 2, Instant::now()).await;
-        for parse in [parse_xunit, parse_check] {
-            let mut report = ReportCard { passed: true, ..ReportCard::default() };
-            parse(&mut report, &bytes);
-            assert!(!report.passed);
-        }
+        let mut report = ReportCard { passed: true, ..ReportCard::default() };
+        assert_eq!(parse_xunit(&mut report, &bytes), 0.0);
+        assert!(!report.passed);
+        let mut report = ReportCard { passed: true, ..ReportCard::default() };
+        parse_check(&mut report, &bytes);
+        assert!(!report.passed);
     }
 
     #[test]
@@ -2632,6 +2644,23 @@ print('writer started')
     }
 
     #[test]
+    fn xunit_parser_averages_credit_without_changing_outcomes() {
+        let mut report = ReportCard::default();
+        let partial = parse_xunit(
+            &mut report,
+            br#"<testsuite>
+            <testcase name="pass"/>
+            <testcase name="a" credit="0.5"><failure/></testcase>
+            <testcase name="b" credit="0.25" status="failed"/>
+            <testcase name="bad" credit="NaN"><failure/></testcase>
+        </testsuite>"#,
+        );
+        assert_eq!(score_from_report(&report, partial), 1.75 / 4.0);
+        assert_eq!(report.note, "Passed 1/4 tests");
+        assert!(!report.passed);
+    }
+
+    #[test]
     fn xunit_parser_fails_invalid_xml_and_counts_skipped_as_failed() {
         let mut report =
             ReportCard { passed: true, note: String::new(), duration: None, results: Vec::new() };
@@ -2647,7 +2676,7 @@ print('writer started')
         );
         assert!(!report.passed);
         assert_eq!(report.note, "Passed 1/2 tests");
-        assert_eq!(score_from_report(&report), 0.5);
+        assert_eq!(score_from_report(&report, 0.0), 0.5);
 
         let mut report = ReportCard { passed: true, ..ReportCard::default() };
         parse_xunit(
@@ -2655,7 +2684,7 @@ print('writer started')
             br#"<testsuite><testcase name="not executed" status="notrun"/></testsuite>"#,
         );
         assert!(!report.passed);
-        assert_eq!(score_from_report(&report), 0.0);
+        assert_eq!(score_from_report(&report, 0.0), 0.0);
     }
 
     #[test]

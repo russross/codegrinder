@@ -222,6 +222,7 @@ impl Drop for Live {
 }
 
 pub struct CaseResult {
+    pub partial_credit: f64,
     pub elapsed: Duration,
     pub failure: Option<Vec<u8>>,
 }
@@ -238,6 +239,41 @@ struct Manager<'a> {
 }
 
 impl Manager<'_> {
+    // Extra output can stop matching in the middle of a 64-record batch.
+    // Check the remaining expected prefix before cleanup drains more bytes.
+    fn current_output_complete(&self) -> bool {
+        let ends = self.transcript.phases[self.phase].ends;
+        self.live.captures.iter().enumerate().all(|(stream, capture)| {
+            let mut remaining = &capture.bytes[capture.matched..];
+            for &record in &self.transcript.expected[stream][capture.next..ends[stream]] {
+                let Some(rest) = remaining.strip_prefix(self.transcript.payload(record)) else {
+                    return false;
+                };
+                remaining = rest;
+            }
+            true
+        })
+    }
+
+    fn partial_credit(&self) -> f64 {
+        // Each pair brackets the output following one input line. Equal
+        // endpoints skip contiguous inputs and a trailing input without output.
+        let mut total = 0;
+        let mut completed = 0;
+        for (index, pair) in self.transcript.phases.windows(2).enumerate() {
+            if pair[0].ends == pair[1].ends {
+                continue;
+            }
+            total += 1;
+            let phase = index + 1;
+            if phase < self.phase || (phase == self.phase && self.current_output_complete()) {
+                completed += 1;
+            }
+        }
+        // A failed case always loses the final nonempty block.
+        if total <= 1 { 0.0 } else { completed.min(total - 1) as f64 / total as f64 }
+    }
+
     fn display(&mut self, out: &mut impl Write) -> io::Result<()> {
         while let Some(record) = self.transcript.records.get(self.display) {
             match record.action {
@@ -516,7 +552,11 @@ pub fn run_case(
             feedback::color(&mut failure, "1;31", format!("!!!!! test failed: cannot execute command: {error}/incorrect exit status: {code}").as_bytes())?;
             out.write_all(&failure)?;
             log.extend(failure);
-            return Ok(CaseResult { elapsed: start.elapsed(), failure: Some(log) });
+            return Ok(CaseResult {
+                partial_credit: 0.0,
+                elapsed: start.elapsed(),
+                failure: Some(log),
+            });
         }
         Err(error) => return Err(error.into()),
     };
@@ -554,6 +594,8 @@ pub fn run_case(
     }
     let failure = manager.run(config, signals, out)?;
     let elapsed = start.elapsed();
+    let partial_credit =
+        if config.grade && failure.is_some() { manager.partial_credit() } else { 0.0 };
     manager.live.observe_exit()?;
     let observed = manager.live.status;
     manager.live.cleanup()?;
@@ -568,5 +610,5 @@ pub fn run_case(
         feedback::color(out, "32", "✔".as_bytes())?;
         None
     };
-    Ok(CaseResult { elapsed, failure })
+    Ok(CaseResult { elapsed, failure, partial_credit })
 }

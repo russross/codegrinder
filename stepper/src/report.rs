@@ -93,7 +93,14 @@ impl Report {
         Self { tests: 0, failures: 0, elapsed: Duration::ZERO, cases: String::new() }
     }
 
-    pub fn case(&mut self, name: &[u8], elapsed: Duration, failure: Option<&[u8]>, grade: bool) {
+    pub fn case(
+        &mut self,
+        name: &[u8],
+        elapsed: Duration,
+        failure: Option<&[u8]>,
+        partial_credit: f64,
+        grade: bool,
+    ) {
         self.tests += 1;
         self.failures += usize::from(failure.is_some());
         self.elapsed += elapsed;
@@ -101,11 +108,15 @@ impl Report {
             return;
         }
         self.cases.push_str(&format!(
-            "<testcase name=\"{}\" time=\"{:.3}\"{}>",
+            "<testcase name=\"{}\" time=\"{:.3}\"{}",
             escape(name, false),
             elapsed.as_secs_f64(),
             if failure.is_some() { " status=\"failed\"" } else { "" }
         ));
+        if partial_credit > 0.0 {
+            self.cases.push_str(&format!(" credit=\"{partial_credit}\""));
+        }
+        self.cases.push('>');
         if let Some(failure) = failure {
             self.cases.push_str("<failure type=\"failure\">");
             self.cases.push_str(&escape(failure, true));

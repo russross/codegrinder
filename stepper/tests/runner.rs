@@ -456,3 +456,28 @@ fn deterministic_console_feedback_matches_the_shell_reference_byte_for_byte() {
         assert_eq!(body(&actual.stdout), body(&reference.stdout));
     }
 }
+
+#[test]
+fn failed_cases_credit_only_complete_output_prefixes() {
+    let transcript = b"> ready\n< a\n< b\n> one\n! two\n< c\n> three\n< d\n> four\n< e\n> five\n";
+    let start = "echo ready; read a; read b; echo one; echo two >&2";
+    let all = "read c; echo three; read d; echo four; read e; echo five";
+    for (input, program, credit) in [
+        (transcript.as_slice(), format!("{start}; read c; echo wrong"), "0.25"),
+        (transcript, format!("{start}; read c; echo three; echo extra; exit 2"), "0.5"),
+        (transcript, format!("{start}; {all}; exit 1"), "0.75"),
+        (transcript, format!("{start}; {all}; sleep 3"), "0.75"),
+        (transcript, "echo ready; read a; read b; echo one; exit 1".into(), ""),
+        (b"< a\n< b\n> one\n", "read a; read b; echo one; exit 1".into(), ""),
+        (b"< a\n> one\n< b\n", "read a; echo one; read b; exit 1".into(), ""),
+    ] {
+        let fixture = Fixture::new(input);
+        let output =
+            fixture.command().args(["--grade", "--", "sh", "-c", &program]).output().unwrap();
+        assert_result(&output, 1, "Passed 0/1 tests");
+        let xml = fs::read_to_string(fixture.0.join("test_detail.xml")).unwrap();
+        let actual =
+            xml.split_once(" credit=\"").map_or("", |(_, rest)| rest.split('"').next().unwrap());
+        assert_eq!(actual, credit, "{program}: {xml}");
+    }
+}

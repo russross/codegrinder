@@ -275,3 +275,9 @@ Server deployment
 -----------------
 
 `make -C server` uses cargo-zigbuild to compile a static `x86_64-unknown-linux-musl` release executable on Debian or Alpine, verifies that it has neither a dynamic interpreter nor shared-library dependencies, and atomically publishes changed bytes from `target/x86_64-unknown-linux-musl/release/codegrinder` to `mnt/server/codegrinder`. Native formatting, Clippy, and tests continue using the host toolchain. A running process retains its existing executable; the next service start uses the published replacement. OpenRC and systemd definitions select this deployment path and retain an explicit configuration path. Caddy serves the public portions of `mnt/` and returns 404 for `/server` and its descendants. `mostlyclean` preserves the published executable; `clean` removes it without touching configuration or database files.
+
+
+JUnit partial credit
+--------------------
+
+Daycare averages equally weighted testcase scores. Passed cases earn one point. Failed cases earn zero unless their optional `credit` attribute supplies a fraction in [0, 1). Invalid values fall back to zero. Only the commit score incorporates partial credit. Report outcomes, counts and advancement still require whole-case success.

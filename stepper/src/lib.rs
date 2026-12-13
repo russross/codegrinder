@@ -329,14 +329,24 @@ fn run_cli(args: impl IntoIterator<Item = OsString>, signals: &Signals) -> Resul
                     format!("!!!!! test failed: {reason}").as_bytes(),
                 )?;
                 out.write_all(&log)?;
-                runner::CaseResult { elapsed: Duration::ZERO, failure: Some(log) }
+                runner::CaseResult {
+                    partial_credit: 0.0,
+                    elapsed: Duration::ZERO,
+                    failure: Some(log),
+                }
             }
         };
         out.write_all(b"\n")?;
         out.flush()?;
         let failed = result.failure.is_some();
         let name = path.file_name().unwrap_or_else(|| OsStr::new(""));
-        report.case(name.as_bytes(), result.elapsed, result.failure.as_deref(), config.grade);
+        report.case(
+            name.as_bytes(),
+            result.elapsed,
+            result.failure.as_deref(),
+            result.partial_credit,
+            config.grade,
+        );
         if failed && !config.grade {
             break;
         }
