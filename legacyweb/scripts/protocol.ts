@@ -16,7 +16,7 @@ interface WorkspaceProblem {
   workspace: WorkspaceResponse;
 }
 
-interface DaycareResponseCallbacks {
+interface ActionResponseCallbacks {
   files(files: Record<string, Uint8Array>): void;
   stderr(value: string): void;
   stdout(value: string): void;
@@ -106,7 +106,7 @@ function localStudentFiles(
 // Execution events update the local view; only the final result acknowledges persistence.
 async function consumeActionResponses(
   responses: ActionResponses,
-  callbacks: DaycareResponseCallbacks,
+  callbacks: ActionResponseCallbacks,
 ): Promise<AssignmentActionResult> {
   for await (const response of responses) {
     const responseBody = response.response;
@@ -148,7 +148,7 @@ export {
 
 export type {
   ActionControls,
-  DaycareResponseCallbacks,
+  ActionResponseCallbacks,
   ActionResponses,
   WorkspaceFiles,
   WorkspaceProblem,

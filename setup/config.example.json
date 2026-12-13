@@ -1,6 +1,5 @@
 {
     "hostname": "codegrinder.example.edu",
-    "daycareSecret": "",
     "ltiSecret": "",
     "sessionSecret": "",
     "capacity": 1,

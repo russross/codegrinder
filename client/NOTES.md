@@ -5,7 +5,7 @@ This document defines the VM client's operation flows, ownership rules, persiste
 
 The protocol is defined in [codegrinder.proto](../protocol/codegrinder.proto). The browser uses the generated protobuf-ts field names.
 
-The one-time login token is used only by `Hello`. The returned raw session key is stored in tab-scoped session storage, and the token is removed from the URL. All later requests, including `RunAssignmentAction`, carry the session key as `authorization: Bearer SESSION_KEY` metadata to the same-origin server. The browser exchanges no signed runtime bundles or separate daycare requests.
+The one-time login token is used only by `Hello`. The returned raw session key is stored in tab-scoped session storage, and the token is removed from the URL. All later requests, including `RunAssignmentAction`, carry the session key as `authorization: Bearer SESSION_KEY` metadata to the same-origin server.
 
 
 Initial assignment load
@@ -79,7 +79,7 @@ The entire server-coordinated action occupies the same queue as ordinary saves. 
 
 2.  Capture the submitted workspace revision and build `RunAssignmentActionRequest` with the assignment key, problem ID, current step, selected action, note `exam interface: ACTION`, and only `studentOwnedFiles`. Actor identity, timestamps, system files, commands, and limits come from the server.
 
-3.  Call `RunAssignmentAction` with bearer metadata and a 120-second deadline. The server performs a files-only save/hydration transaction, runs daycare outside transactions, and for grades performs the result save and eligible LMS passback scheduling. No signed bundles, runtime decoding, hostname selection, or final save request passes through the browser.
+3.  Call `RunAssignmentAction` with bearer metadata and a 120-second deadline. The server performs a files-only save/hydration transaction, runs daycare outside transactions, and for grades performs the result save and eligible LMS passback scheduling.
 
 4.  For non-grade actions, display streamed terminal events. An `EventMessage` containing files may update only existing student-owned paths. Those bytes update both `studentOwnedFiles` and the corresponding live 9p file when its current shape permits it. A structurally incompatible path reports a write failure while retaining the returned official bytes for persistence. Require an explicit completion result for every action; ordinary stream closure is failure. A non-grade result must not contain a grade.
 

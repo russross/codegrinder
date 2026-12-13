@@ -626,8 +626,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::daycare::RuntimeBundle;
     use crate::db::open_test_connection;
-    use crate::mutations::{save_problem_type, save_problem_type_files};
+    use crate::mutations::{save_local_grade, save_problem_type, save_problem_type_files};
     use crate::proto::{Commit, CommitSaveStatus, ReportCard, WorkspaceFileState};
     use crate::timeutil::db_time;
     use chrono::{Duration, Utc};
@@ -1304,7 +1305,7 @@ mod tests {
         passed: bool,
         files: &[(&str, &[u8])],
     ) {
-        let mut commit = Commit {
+        let commit = Commit {
             assignment: Some(key(user_id, problem_set_id)),
             problem_id: "p1".to_owned(),
             step,
@@ -1323,36 +1324,10 @@ mod tests {
                 .collect(),
             ..Commit::default()
         };
-        if !passed {
-            commit.report_card.as_mut().unwrap().passed = false;
-        }
-        crate::mutations::save_graded_commit(
+        save_local_grade(
             conn,
             &user(conn, user_id),
-            &crate::signatures::encode_signed_runtime_bundle(
-                &crate::proto::RuntimeBundle {
-                    user_id: user_id.to_owned(),
-                    commit: Some(commit),
-                    ..crate::proto::RuntimeBundle::default()
-                },
-                "daycare-secret",
-            )
-            .unwrap(),
-            &crate::config::ServerConfig {
-                hostname: "ta.example".to_owned(),
-                daycare_secret: "daycare-secret".to_owned(),
-                lti_secret: "lti-secret".to_owned(),
-                session_secret: "session-secret".to_owned(),
-                capacity: 1,
-                problem_types: Vec::new(),
-                tool_name: "CodeGrinder".to_owned(),
-                tool_id: "codegrinder".to_owned(),
-                tool_description: "Programming exercises".to_owned(),
-                container_engine: "docker".to_owned(),
-                sqlite3_path: std::path::PathBuf::new(),
-                sessions_expire: Vec::new(),
-                ip_filter: crate::config::IpFilterConfig::default(),
-            },
+            RuntimeBundle { commit: Some(commit), ..RuntimeBundle::default() },
             true,
         )
         .unwrap();

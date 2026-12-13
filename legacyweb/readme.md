@@ -25,11 +25,8 @@ Assignment work uses server-owned workspace state:
     and the actions available for a step.
 3.  Sync refreshes the workspace and sends only student-owned files to
     `SaveWorkspaceCommit`.
-4.  Grade calls `SaveUngradedCommit`, streams the signed bundle through
-    `Daycare`, and sends the returned signed bundle to `SaveGradedCommit`.
-5.  Interactive actions stop after Daycare and do not call
-    `SaveGradedCommit`.
-6.  Reset reloads `WORKSPACE_FILE_STATE_STEP_START` and changes only the local
+4.  Grade and other actions call `RunAssignmentAction` and stream events from the server. The final result carries the save status and, for grades, the report and LMS lock decision.
+5.  Reset reloads `WORKSPACE_FILE_STATE_STEP_START` and changes only the local
     browser workspace.
 
 The Test control appears when the workspace advertises a `test` action. It is a
@@ -53,10 +50,6 @@ the CodeGrinder API client or make daycare calls. Legacy `/web/` embeds without
 `problemType` continue to use `python3unittest`, matching the former Python web
 client. The standalone editor accepts the same `problemType` parameter and
 presents the supported types as buttons when generating embed HTML.
-
-The frontend treats signed runtime-bundle bytes as opaque. It decodes a copy to
-find the daycare hostname and inspect the final report, but forwards the
-original bytes unchanged.
 
 Source layout
 -------------
@@ -205,8 +198,7 @@ Hosting
 -------
 
 CodeGrinder serves this directory and its gRPC-Web endpoint from the same
-origin. Daycare calls may use another registered host; CORS is therefore
-required at the daycare boundary. Deploy all generated JavaScript artifacts as
+origin. Deploy all generated JavaScript artifacts as
 one generation. The build-identity preflight in `bun run test:browser` detects
 a partial copy before it exercises the page.
 

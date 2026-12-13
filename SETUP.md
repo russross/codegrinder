@@ -67,7 +67,7 @@ The server requires an explicit configuration path:
 
     codegrinder --config /etc/codegrinder/config.json
 
-The server always runs TA bookkeeping and a local daycare. `hostname` is the public host returned to execution clients; `problemTypes` lists the locally supported types, and `capacity` limits concurrent containers. All LMS, session, and daycare signing secrets are required. When updating an existing installation, remove `taHostname` from its JSON configuration and remove role flags from its service command. Unknown configuration fields are rejected.
+The server runs TA bookkeeping and local container execution. `hostname` is the public host used for LTI. `problemTypes` lists the locally supported types, and `capacity` limits concurrent containers. LMS and session secrets are required. Before starting an upgraded server, remove `daycareSecret` from its JSON configuration. The server rejects unknown configuration fields. Clients must support `RunAssignmentAction` for grading and actions and `RunAuthorProblem` for authoring.
 
 `CODEGRINDER_CONFIG` may select the path instead. The server never
 searches a user's home directory for configuration or data. Relative

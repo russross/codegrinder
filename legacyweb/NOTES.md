@@ -23,7 +23,7 @@ Page startup and authentication
 4. Send authenticated TA calls with `authorization: Bearer SESSION_KEY`. An empty session key in a restoring `Hello` response retains the stored key. Failed restoration clears authentication. Login can also accept a pasted token through the login prompt; logout clears local session state.
 5. If `assignment` is present, require authentication and load that assignment. Startup failure clears the local session and reports the error; assignment launch mode shows Run unavailable rather than presenting an unrelated standalone runtime as ready.
 
-The TA and server-coordinated execution transport are same-origin. Execution uses authenticated `RunAssignmentAction` with a 120-second timeout; ordinary TA calls use a ten-second timeout. The browser does not exchange signed runtime bundles or connect directly to daycare. Browser possession of a session or assignment URL never bypasses server access checks. Clearing tab storage/logout does not itself revoke a database session.
+The TA and server-coordinated execution transport are same-origin. Execution uses authenticated `RunAssignmentAction` with a 120-second timeout; ordinary TA calls use a ten-second timeout. Browser possession of a session or assignment URL never bypasses server access checks. Clearing tab storage/logout does not itself revoke a database session.
 
 
 Assignment and problem selection

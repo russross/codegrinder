@@ -18,7 +18,6 @@ pub struct IpFilterConfig {
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub hostname: String,
-    pub daycare_secret: String,
     pub lti_secret: String,
     pub session_secret: String,
     pub capacity: usize,
@@ -44,8 +43,6 @@ struct RawIpFilter {
 struct RawConfig {
     #[serde(default)]
     hostname: String,
-    #[serde(default)]
-    daycare_secret: String,
     #[serde(default)]
     lti_secret: String,
     #[serde(default)]
@@ -96,7 +93,6 @@ pub fn load_config(path: &Path) -> AppResult<ServerConfig> {
     let whitelist = raw.ip_filter.map(|filter| filter.whitelist).unwrap_or_default();
     Ok(ServerConfig {
         hostname: raw.hostname,
-        daycare_secret: decode_base64_if_needed(&raw.daycare_secret),
         lti_secret: raw.lti_secret,
         session_secret: decode_base64_if_needed(&raw.session_secret),
         capacity: raw.capacity,
@@ -124,11 +120,6 @@ pub fn validate_config(config: &ServerConfig) -> AppResult<()> {
     if config.hostname.trim().is_empty() {
         return Err(AppError::Internal(
             "cannot run with no hostname in the config file".to_owned(),
-        ));
-    }
-    if config.daycare_secret.trim().is_empty() {
-        return Err(AppError::Internal(
-            "cannot run with no daycareSecret in the config file".to_owned(),
         ));
     }
     if config.lti_secret.trim().is_empty() {
@@ -226,7 +217,6 @@ mod tests {
         let config = config_from_json(
             r#"{
                 "hostname": "example.test",
-                "daycareSecret": "secret",
                 "ltiSecret": "secret",
                 "sessionSecret": "secret",
                 "capacity": 1,
@@ -258,7 +248,6 @@ mod tests {
         let mut config = config_from_json(
             r#"{
                 "hostname": "example.test",
-                "daycareSecret": "secret",
                 "ltiSecret": "secret",
                 "sessionSecret": "secret",
                 "capacity": 1,

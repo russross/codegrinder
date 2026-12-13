@@ -14,26 +14,47 @@ use sha2::Digest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{Mutex, OnceCell, Semaphore, mpsc, watch};
-use tokio_stream::{Stream, StreamExt};
-use tonic::{Response, Status};
+use tokio_stream::Stream;
+use tonic::Status;
 
 use crate::config::ServerConfig;
 use crate::error::{AppError, AppResult};
 use crate::files::checked_relative_path;
 use crate::logging::record;
-use crate::proto::{
-    DaycareRequest, DaycareResponse, EventMessage, ReportCard, ReportCardResult, RuntimeBundle,
-    RuntimeLimits, SignedRuntimeBundle, daycare_response,
-};
-use crate::signatures::{decode_signed_runtime_bundle, encode_signed_runtime_bundle};
-use crate::timeutil::{timestamp, timestamp_to_utc};
+use crate::proto::{AssignmentKey, Commit, EventMessage, ReportCard, ReportCardResult};
+use crate::timeutil::timestamp;
+
+#[derive(Clone, Debug, Default)]
+pub struct RuntimeBundle {
+    pub user_id: String,
+    pub assignment: Option<AssignmentKey>,
+    pub problem_id: String,
+    pub problem_options: Vec<String>,
+    pub step_number: i64,
+    pub total_steps: i64,
+    pub action: String,
+    pub container: String,
+    pub command: String,
+    pub parser: String,
+    pub limits: Option<RuntimeLimits>,
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub commit: Option<Commit>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RuntimeLimits {
+    pub max_cpu: i64,
+    pub max_fd: i64,
+    pub max_file_size: i64,
+    pub max_memory: i64,
+    pub max_threads: i64,
+}
 
 const COMMAND_OUTPUT_LIMIT: usize = 1_000_000;
 const COMMAND_OUTPUT_TRUNCATED: &[u8] = b"\n[... output truncated ...]\n";
 const TRANSCRIPT_EVENT_COUNT_LIMIT: usize = 500;
 const TRANSCRIPT_DATA_LIMIT: usize = 100_000;
 const WORKSPACE_FILE_READ_LIMIT: usize = 100_000_000;
-const SIGNED_REQUEST_MAX_AGE: chrono::Duration = chrono::Duration::minutes(15);
 const DAYCARE_CONTAINER_LABEL: &str = "codegrinder.daycare=1";
 const STUDENT_UID: u64 = 1001;
 const STUDENT_GID: u64 = 1001;
@@ -73,7 +94,6 @@ impl RequestScope {
 
 #[derive(Clone)]
 pub struct DaycareRuntime {
-    config: Arc<ServerConfig>,
     container_command: Arc<Vec<String>>,
     container_slots: Arc<Semaphore>,
     active_runs: Arc<Mutex<BTreeMap<String, ActiveRun>>>,
@@ -82,7 +102,7 @@ pub struct DaycareRuntime {
     instance: Arc<String>,
 }
 
-// Execution stays in process; only the legacy transport adapter signs results.
+#[derive(Debug)]
 pub enum ExecutionUpdate {
     Event(Box<EventMessage>),
     Completed(Box<RuntimeBundle>),
@@ -100,76 +120,12 @@ impl DaycareRuntime {
         };
         Ok(Self {
             container_slots: Arc::new(Semaphore::new(config.capacity)),
-            config,
             container_command: Arc::new(command),
             active_runs: Arc::new(Mutex::new(BTreeMap::new())),
             lifecycles: Arc::new(Mutex::new(BTreeMap::new())),
             next_run_id: Arc::new(AtomicU64::new(1)),
             instance: Arc::new(format!("{:032x}", rand::random::<u128>())),
         })
-    }
-
-    pub async fn run(
-        &self,
-        request: DaycareRequest,
-        deadline: Option<Instant>,
-    ) -> Result<Response<DaycareStream>, Status> {
-        let deadline = deadline.unwrap_or_else(|| Instant::now() + DEFAULT_REQUEST_TIMEOUT);
-        let (tx, rx) = mpsc::channel(64);
-        let runtime = self.clone();
-        tokio::spawn(async move {
-            let decoded = request
-                .bundle
-                .ok_or_else(|| AppError::BadRequest("bundle is required".to_owned()))
-                .and_then(|signed| {
-                    validate_and_decode_action(
-                        &signed,
-                        &runtime.config.daycare_secret,
-                        &runtime.config.hostname,
-                    )
-                });
-            let bundle = match decoded {
-                Ok(bundle) => bundle,
-                Err(err) => {
-                    let _ = tx
-                        .send(Ok(DaycareResponse {
-                            response: Some(daycare_response::Response::Error(err.to_string())),
-                        }))
-                        .await;
-                    return;
-                }
-            };
-            let grade = bundle.action == "grade";
-            let mut execution = runtime.execute(bundle, Some(deadline));
-            loop {
-                let update = tokio::select! {
-                    biased;
-                    _ = tx.closed() => break,
-                    update = execution.next() => update,
-                };
-                let Some(update) = update else { break };
-                let response = match update {
-                    Ok(ExecutionUpdate::Event(event)) => daycare_response::Response::Event(*event),
-                    Ok(ExecutionUpdate::Completed(bundle)) if grade => {
-                        match encode_signed_runtime_bundle(&bundle, &runtime.config.daycare_secret)
-                        {
-                            Ok(signed) => daycare_response::Response::Bundle(signed),
-                            Err(err) => daycare_response::Response::Error(err.to_string()),
-                        }
-                    }
-                    Ok(ExecutionUpdate::Completed(_)) => continue,
-                    Err(status) => daycare_response::Response::Error(status.message().to_owned()),
-                };
-                if tx.send(Ok(DaycareResponse { response: Some(response) })).await.is_err() {
-                    break;
-                }
-            }
-        });
-        let stream = ResponseStream {
-            receiver: Some(rx),
-            deadline: Box::pin(tokio::time::sleep_until(deadline.into())),
-        };
-        Ok(Response::new(Box::pin(stream) as DaycareStream))
     }
 
     pub fn execute(&self, bundle: RuntimeBundle, deadline: Option<Instant>) -> ExecutionStream {
@@ -335,9 +291,6 @@ impl DaycareRuntime {
     }
 }
 
-pub type DaycareStream =
-    Pin<Box<dyn Stream<Item = Result<DaycareResponse, Status>> + Send + 'static>>;
-
 // Transport deadlines close the receiver even while its worker owns unresolved Docker work.
 struct ResponseStream<T> {
     receiver: Option<mpsc::Receiver<Result<T, Status>>>,
@@ -369,8 +322,7 @@ impl RunContext {
     fn new(run_id: u64, bundle: &RuntimeBundle) -> Self {
         Self {
             fields: format!(
-                "run={run_id} host={:?} user={:?} assignment={:?} problem={:?} step={} action={:?}",
-                bundle.hostname,
+                "run={run_id} user={:?} assignment={:?} problem={:?} step={} action={:?}",
                 bundle.user_id,
                 bundle.assignment,
                 bundle.problem_id,
@@ -383,50 +335,6 @@ impl RunContext {
     fn log(&self, level: &str, event: &str, fields: std::fmt::Arguments<'_>) {
         record(level, event, format_args!("{} {fields}", self.fields));
     }
-}
-
-fn validate_and_decode_action(
-    envelope: &SignedRuntimeBundle,
-    secret: &str,
-    hostname: &str,
-) -> AppResult<RuntimeBundle> {
-    let bundle = decode_signed_runtime_bundle(envelope, secret)?;
-    if bundle.hostname.is_empty()
-        || bundle.user_id.is_empty()
-        || bundle.problem_id.is_empty()
-        || bundle.action.is_empty()
-        || bundle.container.trim().is_empty()
-        || bundle.command.trim().is_empty()
-    {
-        return Err(AppError::BadRequest(
-            "runtime bundle is missing required identity fields".to_owned(),
-        ));
-    }
-    if bundle.hostname != hostname {
-        return Err(AppError::BadRequest(format!(
-            "runtime bundle is signed for host {}, this is {hostname}",
-            bundle.hostname
-        )));
-    }
-    let commit = bundle
-        .commit
-        .as_ref()
-        .ok_or_else(|| AppError::BadRequest("runtime bundle must include the commit".to_owned()))?;
-    if commit.action != bundle.action {
-        return Err(AppError::BadRequest(
-            "commit action does not match runtime bundle action".to_owned(),
-        ));
-    }
-    let updated = commit
-        .updated_at
-        .as_ref()
-        .map(timestamp_to_utc)
-        .transpose()?
-        .ok_or_else(|| AppError::BadRequest("commit updated_at is required".to_owned()))?;
-    if (Utc::now() - updated).abs() > SIGNED_REQUEST_MAX_AGE {
-        return Err(AppError::BadRequest("runtime bundle signature is too old".to_owned()));
-    }
-    Ok(bundle)
 }
 
 fn effective_limits(bundle: &RuntimeBundle) -> AppResult<RuntimeLimits> {
@@ -476,7 +384,7 @@ fn action_timeout(limits: &RuntimeLimits) -> Duration {
     Duration::from_secs(cpu.saturating_mul(2).saturating_add(5))
 }
 
-// Resolve signed execution settings once, before admission or container allocation.
+// Resolve execution settings once, before admission or container allocation.
 struct ExecutionSpec {
     command: Vec<String>,
     limits: RuntimeLimits,
@@ -1786,13 +1694,10 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use chrono::{Duration as ChronoDuration, Utc};
     use tokio_stream::StreamExt;
 
     use super::*;
     use crate::config::{IpFilterConfig, ServerConfig};
-    use crate::proto::{AssignmentKey, Commit, RuntimeLimits};
-    use crate::signatures::{decode_signed_runtime_bundle, encode_signed_runtime_bundle};
 
     #[tokio::test]
     async fn missing_report_after_command_failure_completes_as_failed_grade() {
@@ -1886,10 +1791,7 @@ esac
         );
         let container =
             Container::new(Arc::new(vec![engine.display().to_string()]), "known-id".to_owned());
-        let config = test_config(dir.path());
-        let bundle =
-            decode_signed_runtime_bundle(&signed_runtime(&config, |_| {}), &config.daycare_secret)
-                .unwrap();
+        let bundle = test_runtime(|_| {});
         let context = RunContext::new(1, &bundle);
         let (tx, mut rx) = mpsc::channel(1);
         let worker = tokio::spawn(async move {
@@ -1929,13 +1831,10 @@ esac
         let mut config = test_config(dir.path());
         config.capacity = 2;
         config.container_engine = engine.display().to_string();
-        let runtime = DaycareRuntime::new(Arc::new(config.clone())).unwrap();
-        let request = DaycareRequest { bundle: Some(signed_runtime(&config, |_| {})) };
-        let mut old = runtime
-            .run(request.clone(), Some(Instant::now() + Duration::from_millis(100)))
-            .await
-            .unwrap()
-            .into_inner();
+        let runtime = DaycareRuntime::new(Arc::new(config)).unwrap();
+        let request = test_runtime(|_| {});
+        let mut old =
+            runtime.execute(request.clone(), Some(Instant::now() + Duration::from_millis(100)));
         wait_for_file(&dir.path().join("creating")).await;
         let status = tokio::time::timeout(Duration::from_secs(1), old.next())
             .await
@@ -1945,11 +1844,11 @@ esac
         assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
         assert!(old.next().await.is_none());
         drop(old);
-        let pending = runtime.run(request.clone(), None).await.unwrap();
+        let pending = runtime.execute(request.clone(), None);
         tokio::task::yield_now().await;
         drop(pending);
         wait_for_idle(&runtime).await;
-        let mut newest = runtime.run(request, None).await.unwrap().into_inner();
+        let mut newest = runtime.execute(request, None);
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(runtime.container_slots.available_permits(), 1);
         assert_eq!(
@@ -1993,12 +1892,12 @@ esac
         let mut config = test_config(dir.path());
         config.capacity = 2;
         config.container_engine = engine.display().to_string();
-        let runtime = DaycareRuntime::new(Arc::new(config.clone())).unwrap();
-        let request = DaycareRequest { bundle: Some(signed_runtime(&config, |_| {})) };
-        let old = runtime.run(request.clone(), None).await.unwrap();
+        let runtime = DaycareRuntime::new(Arc::new(config)).unwrap();
+        let request = test_runtime(|_| {});
+        let old = runtime.execute(request.clone(), None);
         wait_for_file(&dir.path().join("attempted")).await;
         drop(old);
-        let mut newest = runtime.run(request, None).await.unwrap().into_inner();
+        let mut newest = runtime.execute(request, None);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(runtime.container_slots.available_permits(), 1);
         assert_eq!(
@@ -2037,28 +1936,14 @@ esac
         );
         let mut config = test_config(dir.path());
         config.container_engine = engine.display().to_string();
-        let runtime = DaycareRuntime::new(Arc::new(config.clone())).unwrap();
-        let mut stream = runtime
-            .run(DaycareRequest { bundle: Some(signed_runtime(&config, |_| {})) }, None)
-            .await
-            .unwrap()
-            .into_inner();
+        let runtime = DaycareRuntime::new(Arc::new(config)).unwrap();
+        let mut stream = runtime.execute(test_runtime(|_| {}), None);
         expect_grade(&mut stream).await;
         drop(stream);
         wait_for_file(&dir.path().join("removal-attempted")).await;
         assert_eq!(runtime.container_slots.available_permits(), 0);
         let mut queued = runtime
-            .run(
-                DaycareRequest {
-                    bundle: Some(signed_runtime(&config, |bundle| {
-                        bundle.user_id = "another-student".to_owned()
-                    })),
-                },
-                None,
-            )
-            .await
-            .unwrap()
-            .into_inner();
+            .execute(test_runtime(|bundle| bundle.user_id = "another-student".to_owned()), None);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(
             fs::read_to_string(dir.path().join("engine.log"))
@@ -2075,7 +1960,7 @@ esac
     }
 
     #[tokio::test]
-    async fn unconfirmed_stop_prevents_report_extraction_and_signing() {
+    async fn unconfirmed_stop_prevents_report_extraction_and_completion() {
         let dir = tempfile::tempdir().unwrap();
         let engine = scripted_engine(
             dir.path(),
@@ -2089,28 +1974,18 @@ esac
         );
         let mut config = test_config(dir.path());
         config.container_engine = engine.display().to_string();
-        let runtime = DaycareRuntime::new(Arc::new(config.clone())).unwrap();
-        let mut stream = runtime
-            .run(
-                DaycareRequest {
-                    bundle: Some(signed_runtime(&config, |bundle| {
-                        bundle.parser = "xunit".to_owned()
-                    })),
-                },
-                None,
-            )
-            .await
-            .unwrap()
-            .into_inner();
+        let runtime = DaycareRuntime::new(Arc::new(config)).unwrap();
+        let mut stream =
+            runtime.execute(test_runtime(|bundle| bundle.parser = "xunit".to_owned()), None);
         let mut error = false;
         while let Some(response) = stream.next().await {
-            match response.unwrap().response.unwrap() {
-                daycare_response::Response::Error(message) => {
-                    assert!(message.contains("could not confirm"));
+            match response {
+                Err(message) => {
+                    assert!(message.message().contains("could not confirm"));
                     error = true;
                 }
-                daycare_response::Response::Bundle(_) => {
-                    panic!("signed a result from a live workspace")
+                Ok(ExecutionUpdate::Completed(_)) => {
+                    panic!("returned a result from a live workspace")
                 }
                 _ => {}
             }
@@ -2134,16 +2009,10 @@ esac
         );
         let mut config = test_config(dir.path());
         config.container_engine = engine.display().to_string();
-        let runtime = DaycareRuntime::new(Arc::new(config.clone())).unwrap();
-        let mut stream = runtime
-            .run(DaycareRequest { bundle: Some(signed_runtime(&config, |_| {})) }, None)
-            .await
-            .unwrap()
-            .into_inner();
-        let message = stream.next().await.unwrap().unwrap();
-        assert!(
-            matches!(message.response, Some(daycare_response::Response::Error(error)) if error.contains("image is unavailable"))
-        );
+        let runtime = DaycareRuntime::new(Arc::new(config)).unwrap();
+        let mut stream = runtime.execute(test_runtime(|_| {}), None);
+        let message = stream.next().await.unwrap();
+        assert!(matches!(message, Err(error) if error.message().contains("image is unavailable")));
         assert!(stream.next().await.is_none());
         assert_eq!(runtime.container_slots.available_permits(), 1);
         assert!(!fs::read_to_string(dir.path().join("engine.log")).unwrap().contains("create "));
@@ -2187,12 +2056,12 @@ esac
         .unwrap();
     }
 
-    async fn expect_grade(stream: &mut DaycareStream) {
+    async fn expect_grade(stream: &mut ExecutionStream) {
         tokio::time::timeout(Duration::from_secs(4), async {
             while let Some(response) = stream.next().await {
-                match response.unwrap().response.unwrap() {
-                    daycare_response::Response::Bundle(_) => return,
-                    daycare_response::Response::Error(message) => panic!("{message}"),
+                match response {
+                    Ok(ExecutionUpdate::Completed(_)) => return,
+                    Err(message) => panic!("{message}"),
                     _ => {}
                 }
             }
@@ -2219,9 +2088,9 @@ exec docker "$@"
         );
         let mut config = test_config(dir.path());
         config.container_engine = engine.display().to_string();
-        let runtime = DaycareRuntime::new(Arc::new(config.clone())).unwrap();
+        let runtime = DaycareRuntime::new(Arc::new(config)).unwrap();
         let user = format!("daycare-test-{:032x}", rand::random::<u128>());
-        let signed = signed_runtime(&config, |bundle| {
+        let bundle = test_runtime(|bundle| {
             bundle.user_id = user.clone();
             bundle.container = std::env::var("CODEGRINDER_TEST_IMAGE")
                 .unwrap_or_else(|_| "codegrinder/python:latest".to_owned());
@@ -2255,22 +2124,15 @@ with open('test_detail.xml', 'w') as report:
 print('writer started')
 "#.to_vec())]);
         });
-        let mut stream = runtime
-            .run(
-                DaycareRequest { bundle: Some(signed) },
-                Some(Instant::now() + Duration::from_secs(30)),
-            )
-            .await
-            .unwrap()
-            .into_inner();
+        let mut stream = runtime.execute(bundle, Some(Instant::now() + Duration::from_secs(30)));
         let mut final_bundle = None;
         let mut errors = Vec::new();
         let mut artifact = None;
         while let Some(response) = stream.next().await {
-            match response.unwrap().response.unwrap() {
-                daycare_response::Response::Bundle(bundle) => final_bundle = Some(bundle),
-                daycare_response::Response::Error(error) => errors.push(error),
-                daycare_response::Response::Event(event) => {
+            match response {
+                Ok(ExecutionUpdate::Completed(bundle)) => final_bundle = Some(bundle),
+                Err(error) => errors.push(error),
+                Ok(ExecutionUpdate::Event(event)) => {
                     if let Some(content) = event.files.get("artifact.txt") {
                         artifact = Some(content.clone());
                     }
@@ -2279,8 +2141,7 @@ print('writer started')
         }
         // Stream exhaustion follows cleanup, so assertions cannot strand a running writer.
         assert!(errors.is_empty(), "{errors:?}");
-        let bundle =
-            decode_signed_runtime_bundle(&final_bundle.unwrap(), &config.daycare_secret).unwrap();
+        let bundle = final_bundle.unwrap();
         assert!(bundle.commit.unwrap().report_card.unwrap().passed);
         assert!(artifact.is_some_and(|content| !content.is_empty()));
         let log = fs::read_to_string(dir.path().join("engine.log")).unwrap();
@@ -2364,10 +2225,7 @@ print('writer started')
                 .replace("exec) exit 0 ;;", "exec) printf 'before timeout\\n'; exec sleep 30 ;;"),
         )
         .unwrap();
-        let config = test_config(dir.path());
-        let mut bundle =
-            decode_signed_runtime_bundle(&signed_runtime(&config, |_| {}), &config.daycare_secret)
-                .unwrap();
+        let mut bundle = test_runtime(|_| {});
         let container = Container::new(
             Arc::new(vec![engine.display().to_string()]),
             "test-container".to_owned(),
@@ -2420,26 +2278,19 @@ print('writer started')
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path());
         config.container_engine = fake_engine(dir.path()).display().to_string();
-        let runtime = DaycareRuntime::new(Arc::new(config.clone())).unwrap();
+        let runtime = DaycareRuntime::new(Arc::new(config)).unwrap();
         let slot = runtime.container_slots.acquire().await.unwrap();
 
         // A disconnected queued request must disappear while capacity remains occupied.
-        let signed = signed_runtime(&config, |_| {});
-        let stream = runtime.run(DaycareRequest { bundle: Some(signed) }, None).await.unwrap();
+        let bundle = test_runtime(|_| {});
+        let stream = runtime.execute(bundle, None);
         wait_for_active(&runtime).await;
         drop(stream);
         wait_for_idle(&runtime).await;
 
         // The same queue observes the client's absolute deadline without needing output.
-        let signed = signed_runtime(&config, |_| {});
-        let mut stream = runtime
-            .run(
-                DaycareRequest { bundle: Some(signed) },
-                Some(Instant::now() + Duration::from_millis(50)),
-            )
-            .await
-            .unwrap()
-            .into_inner();
+        let bundle = test_runtime(|_| {});
+        let mut stream = runtime.execute(bundle, Some(Instant::now() + Duration::from_millis(50)));
         tokio::time::timeout(Duration::from_secs(2), async {
             while stream.next().await.is_some() {}
         })
@@ -2460,16 +2311,14 @@ print('writer started')
         fs::write(&engine, script).unwrap();
         let mut config = test_config(dir.path());
         config.container_engine = engine.display().to_string();
-        let runtime = DaycareRuntime::new(Arc::new(config.clone())).unwrap();
-        let signed = signed_runtime(&config, |_| {});
-        let mut stream =
-            runtime.run(DaycareRequest { bundle: Some(signed) }, None).await.unwrap().into_inner();
+        let runtime = DaycareRuntime::new(Arc::new(config)).unwrap();
+        let bundle = test_runtime(|_| {});
+        let mut stream = runtime.execute(bundle, None);
 
         // This output must arrive while the fake student command is still sleeping.
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if let Some(daycare_response::Response::Event(event)) =
-                    stream.next().await.unwrap().unwrap().response
+                if let Ok(ExecutionUpdate::Event(event)) = stream.next().await.unwrap()
                     && event.event == "stdout"
                 {
                     assert_eq!(event.stream_data, b"working\n");
@@ -2518,13 +2367,12 @@ print('writer started')
         fs::write(&engine, script).unwrap();
         let mut config = test_config(dir.path());
         config.container_engine = engine.display().to_string();
-        let runtime = DaycareRuntime::new(Arc::new(config.clone())).unwrap();
-        let request = DaycareRequest { bundle: Some(signed_runtime(&config, |_| {})) };
-        let mut old = runtime.run(request.clone(), None).await.unwrap().into_inner();
+        let runtime = DaycareRuntime::new(Arc::new(config)).unwrap();
+        let request = test_runtime(|_| {});
+        let mut old = runtime.execute(request.clone(), None);
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if let Some(daycare_response::Response::Event(event)) =
-                    old.next().await.unwrap().unwrap().response
+                if let Ok(ExecutionUpdate::Event(event)) = old.next().await.unwrap()
                     && event.event == "stdout"
                 {
                     break;
@@ -2535,11 +2383,11 @@ print('writer started')
         .unwrap();
 
         // The replacement must finish well before the old command's CPU-derived timeout.
-        let mut replacement = runtime.run(request, None).await.unwrap().into_inner();
+        let mut replacement = runtime.execute(request, None);
         tokio::time::timeout(Duration::from_secs(2), async {
             let mut graded = false;
             while let Some(response) = replacement.next().await {
-                if let Some(daycare_response::Response::Bundle(_)) = response.unwrap().response {
+                if let Ok(ExecutionUpdate::Completed(_)) = response {
                     graded = true;
                 }
             }
@@ -2595,52 +2443,18 @@ print('writer started')
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path());
         config.container_engine = fake_engine(dir.path()).display().to_string();
-        let runtime = DaycareRuntime::new(Arc::new(config.clone())).unwrap();
-        let signed = signed_runtime(&config, |bundle| bundle.parser = "check".to_owned());
-        let mut stream =
-            runtime.run(DaycareRequest { bundle: Some(signed) }, None).await.unwrap().into_inner();
+        let runtime = DaycareRuntime::new(Arc::new(config)).unwrap();
+        let bundle = test_runtime(|bundle| bundle.parser = "check".to_owned());
+        let mut stream = runtime.execute(bundle, None);
         let mut report = None;
         while let Some(response) = stream.next().await {
-            if let Some(daycare_response::Response::Bundle(signed)) = response.unwrap().response {
-                report = decode_signed_runtime_bundle(&signed, &config.daycare_secret)
-                    .unwrap()
-                    .commit
-                    .unwrap()
-                    .report_card;
+            if let ExecutionUpdate::Completed(bundle) = response.unwrap() {
+                report = bundle.commit.unwrap().report_card;
             }
         }
         let report = report.unwrap();
         assert!(!report.passed);
         assert!(report.note.contains("parsing unit test results"));
-    }
-
-    #[test]
-    fn runtime_validation_rejects_wrong_host_stale_time_and_action_mismatch() {
-        let config = test_config(tempfile::tempdir().unwrap().path());
-
-        let wrong_host = signed_runtime(&config, |bundle| {
-            bundle.hostname = "other.example".to_owned();
-        });
-        assert!(
-            validate_and_decode_action(&wrong_host, &config.daycare_secret, &config.hostname)
-                .is_err()
-        );
-
-        let stale = signed_runtime(&config, |bundle| {
-            bundle.commit.as_mut().unwrap().updated_at =
-                Some(crate::timeutil::timestamp(Utc::now() - ChronoDuration::hours(1)));
-        });
-        assert!(
-            validate_and_decode_action(&stale, &config.daycare_secret, &config.hostname).is_err()
-        );
-
-        let mismatch = signed_runtime(&config, |bundle| {
-            bundle.commit.as_mut().unwrap().action = "demo".to_owned();
-        });
-        assert!(
-            validate_and_decode_action(&mismatch, &config.daycare_secret, &config.hostname)
-                .is_err()
-        );
     }
 
     #[test]
@@ -2689,12 +2503,9 @@ print('writer started')
 
     #[test]
     fn runtime_limit_overrides_cannot_disable_resource_controls() {
-        let config = test_config(tempfile::tempdir().unwrap().path());
-        let signed = signed_runtime(&config, |bundle| {
+        let bundle = test_runtime(|bundle| {
             bundle.problem_options = vec!["maxMemory=0".to_owned()];
         });
-        let bundle =
-            validate_and_decode_action(&signed, &config.daycare_secret, &config.hostname).unwrap();
 
         assert!(effective_limits(&bundle).is_err());
     }
@@ -2792,19 +2603,18 @@ print('writer started')
     }
 
     #[tokio::test]
-    async fn daycare_run_preempts_named_user_container_and_emits_grade_bundle() {
+    async fn daycare_run_preempts_named_user_container_and_emits_grade_result() {
         let dir = tempfile::tempdir().unwrap();
         let engine = fake_engine(dir.path());
         let mut config = test_config(dir.path());
         config.container_engine = engine.display().to_string();
-        let runtime = DaycareRuntime::new(Arc::new(config.clone())).unwrap();
-        let signed = signed_runtime(&config, |_| {});
+        let runtime = DaycareRuntime::new(Arc::new(config)).unwrap();
+        let bundle = test_runtime(|_| {});
 
-        let mut stream =
-            runtime.run(DaycareRequest { bundle: Some(signed) }, None).await.unwrap().into_inner();
+        let mut stream = runtime.execute(bundle, None);
         let mut saw_bundle = false;
         while let Some(response) = stream.next().await {
-            if matches!(response.unwrap().response, Some(daycare_response::Response::Bundle(_))) {
+            if matches!(response, Ok(ExecutionUpdate::Completed(_))) {
                 saw_bundle = true;
             }
         }
@@ -2827,41 +2637,13 @@ print('writer started')
     }
 
     #[tokio::test]
-    async fn non_grade_action_streams_events_without_final_signed_bundle() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = fake_engine(dir.path());
-        let mut config = test_config(dir.path());
-        config.container_engine = engine.display().to_string();
-        let runtime = DaycareRuntime::new(Arc::new(config.clone())).unwrap();
-        let signed = signed_runtime(&config, |bundle| {
-            bundle.action = "demo".to_owned();
-            bundle.commit.as_mut().unwrap().action = "demo".to_owned();
-        });
-
-        let mut stream =
-            runtime.run(DaycareRequest { bundle: Some(signed) }, None).await.unwrap().into_inner();
-        let mut saw_event = false;
-        let mut saw_bundle = false;
-        while let Some(response) = stream.next().await {
-            match response.unwrap().response {
-                Some(daycare_response::Response::Event(_)) => saw_event = true,
-                Some(daycare_response::Response::Bundle(_)) => saw_bundle = true,
-                _ => {}
-            }
-        }
-
-        assert!(saw_event);
-        assert!(!saw_bundle);
-    }
-
-    #[tokio::test]
-    async fn daycare_run_returns_signed_commit_with_transcript_report_downloads_and_limits() {
+    async fn daycare_run_returns_commit_with_transcript_report_downloads_and_limits() {
         let dir = tempfile::tempdir().unwrap();
         let engine = fake_check_engine(dir.path());
         let mut config = test_config(dir.path());
         config.container_engine = engine.display().to_string();
-        let runtime = DaycareRuntime::new(Arc::new(config.clone())).unwrap();
-        let signed = signed_runtime(&config, |bundle| {
+        let runtime = DaycareRuntime::new(Arc::new(config)).unwrap();
+        let bundle = test_runtime(|bundle| {
             bundle.parser = "check".to_owned();
             bundle.problem_options = vec![
                 "maxCPU=7".to_owned(),
@@ -2873,16 +2655,14 @@ print('writer started')
             ];
         });
 
-        let mut stream =
-            runtime.run(DaycareRequest { bundle: Some(signed) }, None).await.unwrap().into_inner();
+        let mut stream = runtime.execute(bundle, None);
         let mut events = Vec::new();
         let mut final_bundle = None;
         while let Some(response) = stream.next().await {
-            match response.unwrap().response {
-                Some(daycare_response::Response::Event(event)) => events.push(event),
-                Some(daycare_response::Response::Bundle(bundle)) => final_bundle = Some(bundle),
-                Some(daycare_response::Response::Error(error)) => panic!("{error}"),
-                _ => {}
+            match response {
+                Ok(ExecutionUpdate::Event(event)) => events.push(event),
+                Ok(ExecutionUpdate::Completed(bundle)) => final_bundle = Some(bundle),
+                Err(error) => panic!("{error}"),
             }
         }
 
@@ -2893,8 +2673,7 @@ print('writer started')
                 .iter()
                 .any(|event| event.files.get("artifact.txt") == Some(&b"artifact".to_vec()))
         );
-        let signed = final_bundle.expect("grade action returns signed bundle");
-        let bundle = decode_signed_runtime_bundle(&signed, &config.daycare_secret).unwrap();
+        let bundle = final_bundle.expect("grade action returns a result");
         let commit = bundle.commit.unwrap();
         let report = commit.report_card.unwrap();
         assert!(!report.passed);
@@ -2932,24 +2711,22 @@ print('writer started')
         let engine = fake_passing_check_exit_engine(dir.path(), 1);
         let mut config = test_config(dir.path());
         config.container_engine = engine.display().to_string();
-        let runtime = DaycareRuntime::new(Arc::new(config.clone())).unwrap();
-        let signed = signed_runtime(&config, |bundle| {
+        let runtime = DaycareRuntime::new(Arc::new(config)).unwrap();
+        let bundle = test_runtime(|bundle| {
             bundle.parser = "check".to_owned();
         });
 
-        let mut stream =
-            runtime.run(DaycareRequest { bundle: Some(signed) }, None).await.unwrap().into_inner();
+        let mut stream = runtime.execute(bundle, None);
         let mut final_bundle = None;
         while let Some(response) = stream.next().await {
-            match response.unwrap().response {
-                Some(daycare_response::Response::Bundle(bundle)) => final_bundle = Some(bundle),
-                Some(daycare_response::Response::Error(error)) => panic!("{error}"),
+            match response {
+                Ok(ExecutionUpdate::Completed(bundle)) => final_bundle = Some(bundle),
+                Err(error) => panic!("{error}"),
                 _ => {}
             }
         }
 
-        let signed = final_bundle.expect("grade action returns signed bundle");
-        let bundle = decode_signed_runtime_bundle(&signed, &config.daycare_secret).unwrap();
+        let bundle = final_bundle.expect("grade action returns a result");
         let report = bundle.commit.unwrap().report_card.unwrap();
         assert!(!report.passed);
         assert!(report.note.starts_with("Passed 1/1 tests in "));
@@ -3003,13 +2780,9 @@ print('writer started')
         archive.into_inner().unwrap()
     }
 
-    fn signed_runtime(
-        config: &ServerConfig,
-        mutate: impl FnOnce(&mut RuntimeBundle),
-    ) -> SignedRuntimeBundle {
+    fn test_runtime(mutate: impl FnOnce(&mut RuntimeBundle)) -> RuntimeBundle {
         let now = Utc::now();
         let mut bundle = RuntimeBundle {
-            hostname: config.hostname.clone(),
             user_id: "student".to_owned(),
             assignment: Some(AssignmentKey {
                 user_id: "student".to_owned(),
@@ -3017,7 +2790,6 @@ print('writer started')
                 problem_set_id: "ps1".to_owned(),
             }),
             problem_id: "p1".to_owned(),
-            problem_note: "Problem".to_owned(),
             step_number: 1,
             total_steps: 1,
             action: "grade".to_owned(),
@@ -3048,7 +2820,7 @@ print('writer started')
             ..RuntimeBundle::default()
         };
         mutate(&mut bundle);
-        encode_signed_runtime_bundle(&bundle, &config.daycare_secret).unwrap()
+        bundle
     }
 
     fn fake_engine(base: &Path) -> PathBuf {
@@ -3138,7 +2910,6 @@ print('writer started')
     fn test_config(base: &Path) -> ServerConfig {
         ServerConfig {
             hostname: "ta.example".to_owned(),
-            daycare_secret: "daycare-secret".to_owned(),
             lti_secret: "lti-secret".to_owned(),
             session_secret: "session-secret".to_owned(),
             capacity: 1,

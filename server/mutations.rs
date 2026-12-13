@@ -1,24 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use ignore::Match;
 use ignore::gitignore::GitignoreBuilder;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::config::ServerConfig;
+use crate::daycare::{RuntimeBundle, RuntimeLimits};
 use crate::error::{AppError, AppResult};
 use crate::files::validate_file_map;
 use crate::proto::{
-    AssignmentKey, AuthorProblemDraft, Commit, CommitSaveStatus, GradingCommit, Problem,
-    ProblemBundle, ProblemSetBundle, ProblemSetProblem, ProblemStep, ProblemType,
-    ProblemTypeAction, RuntimeBundle, RuntimeLimits, SaveMode, SignedRuntimeBundle,
+    AssignmentKey, AuthorProblemDraft, Commit, CommitSaveStatus, ProblemSetBundle,
+    ProblemSetProblem, ProblemType, ProblemTypeAction, RunAssignmentActionRequest, SaveMode,
 };
-use crate::signatures::{decode_signed_runtime_bundle, encode_signed_runtime_bundle};
 use crate::store::{
     UserRow, list_problem_types, load_problem_type, student_owned_paths_from_whitelist_json,
 };
-use crate::timeutil::{db_time, now_utc, parse_db_time, timestamp, timestamp_to_utc};
+use crate::timeutil::{db_time, now_utc, timestamp, timestamp_to_utc};
 
 #[derive(Clone, Debug)]
 pub struct CommitResult {
@@ -31,9 +29,27 @@ type FileMap = BTreeMap<String, Vec<u8>>;
 
 // These values never leave the server. Prepared material remains authoritative
 // while execution runs without a database connection.
+pub struct PreparedProblemMetadata {
+    pub problem_id: String,
+    problem_note: String,
+    problem_tags: Vec<String>,
+    problem_options: Vec<String>,
+    prepared_at: DateTime<Utc>,
+}
+
+#[derive(Default)]
+struct PreparedStep {
+    step: i64,
+    problem_type: String,
+    note: String,
+    weight: i64,
+    files: FileMap,
+    starter_files: FileMap,
+}
+
 pub struct PreparedProblem {
-    pub problem: Problem,
-    pub steps: Vec<ProblemStep>,
+    pub problem: PreparedProblemMetadata,
+    steps: Vec<PreparedStep>,
     pub runtimes: Vec<RuntimeBundle>,
 }
 
@@ -51,14 +67,14 @@ pub fn prepare_local_problem(
     if draft.steps.is_empty() {
         return Err(AppError::BadRequest("problem must contain at least one step".to_owned()));
     }
-    let now = timestamp(now_utc());
-    let problem = Problem {
+    let prepared_at = now_utc();
+    let now = timestamp(prepared_at);
+    let problem = PreparedProblemMetadata {
         problem_id: draft.problem_id.clone(),
         problem_note: draft.problem_note.clone(),
         problem_tags: draft.problem_tags.clone(),
         problem_options: draft.problem_options.clone(),
-        created_at: Some(now),
-        updated_at: Some(now),
+        prepared_at,
     };
     let mut steps = Vec::new();
     let mut runtimes = Vec::new();
@@ -101,14 +117,12 @@ pub fn prepare_local_problem(
                 !student_paths.contains(path) && !problem_type.files.contains_key(path)
             })
             .collect();
-        steps.push(ProblemStep {
-            problem_id: draft.problem_id.clone(),
+        steps.push(PreparedStep {
             step: number,
             problem_type: step.problem_type.clone(),
             note: step.note.clone(),
-            weight: weight as f64,
+            weight,
             files: regular.clone(),
-            whitelist: solution.keys().map(|path| (path.clone(), true)).collect(),
             starter_files,
         });
         // Ownership and continuity use the complete draft. Action availability
@@ -131,11 +145,10 @@ pub fn prepare_local_problem(
         };
         let mut files = regular.clone();
         files.extend(problem_type.files);
-        files.extend(solution.clone());
+        files.extend(solution);
         runtimes.push(RuntimeBundle {
             user_id: actor.user_id.clone(),
             problem_id: draft.problem_id.clone(),
-            problem_note: draft.problem_note.clone(),
             problem_options: draft.problem_options.clone(),
             step_number: number,
             total_steps: draft.steps.len() as i64,
@@ -165,7 +178,7 @@ fn action_limits(action: &ProblemTypeAction) -> RuntimeLimits {
 pub fn prepare_assignment_action(
     conn: &Connection,
     actor: &UserRow,
-    request: crate::proto::RunAssignmentActionRequest,
+    request: RunAssignmentActionRequest,
     ip_allowed: bool,
     installed_types: &[String],
 ) -> AppResult<CommitResult> {
@@ -202,7 +215,6 @@ pub fn prepare_assignment_action(
         user_id: actor.user_id.clone(),
         assignment: commit.assignment.clone(),
         problem_id: commit.problem_id.clone(),
-        problem_note: context.problem_note,
         problem_options: context.problem_options,
         step_number: commit.step,
         total_steps: context.total_steps,
@@ -213,7 +225,6 @@ pub fn prepare_assignment_action(
         limits: Some(action_limits(&action)),
         files,
         commit: Some(Commit { action: request.action, ..commit }),
-        ..RuntimeBundle::default()
     };
     Ok(CommitResult { bundle, save_status: result.save_status, locked: result.locked })
 }
@@ -267,7 +278,7 @@ pub fn save_local_problem(
             "INSERT INTO problem_steps(problem_id, step_number, problem_type, step_note, step_weight)
              VALUES (?, ?, ?, ?, ?)
              ON CONFLICT(problem_id, step_number) DO UPDATE SET problem_type = excluded.problem_type, step_note = excluded.step_note, step_weight = excluded.step_weight",
-            params![problem.problem_id, step.step, step.problem_type, step.note, step.weight as i64],
+            params![problem.problem_id, step.step, step.problem_type, step.note, step.weight],
         )?;
         insert_step_files(conn, &problem.problem_id, step.step, "regular", &step.files)?;
         insert_step_files(conn, &problem.problem_id, step.step, "starter", &step.starter_files)?;
@@ -399,181 +410,6 @@ fn require_positive_integer_weight(value: f64, label: &str) -> AppResult<i64> {
     Ok(out)
 }
 
-pub fn prepare_problem(
-    conn: &Connection,
-    current_user: &UserRow,
-    draft: &AuthorProblemDraft,
-    action_filter: &str,
-    config: &ServerConfig,
-    select_daycare_host: impl Fn(&BTreeSet<String>) -> AppResult<String>,
-) -> AppResult<ProblemBundle> {
-    if draft.problem_id.trim().is_empty() {
-        return Err(AppError::BadRequest("problem id is required".to_owned()));
-    }
-    if draft.problem_note.trim().is_empty() {
-        return Err(AppError::BadRequest("problem note is required".to_owned()));
-    }
-    if draft.steps.is_empty() {
-        return Err(AppError::BadRequest("problem must contain at least one step".to_owned()));
-    }
-    let now = now_utc();
-    let mut problem_types = BTreeMap::new();
-    let mut problem_steps = Vec::new();
-    let mut solution_commits = Vec::new();
-    let mut signed_validation_bundles = Vec::new();
-    let mut prior_solution_paths = BTreeSet::new();
-    let type_names =
-        draft.steps.iter().map(|step| step.problem_type.clone()).collect::<BTreeSet<_>>();
-    let hostname = select_daycare_host(&type_names)?;
-    for (index, step) in draft.steps.iter().enumerate() {
-        let step_number = (index + 1) as i64;
-        if step.step_number != step_number {
-            return Err(AppError::BadRequest(format!(
-                "expected step {step_number}, found {}",
-                step.step_number
-            )));
-        }
-        if step.problem_type.trim().is_empty() {
-            return Err(AppError::BadRequest(format!(
-                "step {step_number} problem type is required"
-            )));
-        }
-        let step_weight =
-            require_positive_integer_weight(step.weight, &format!("step {step_number} weight"))?;
-        let problem_type = load_problem_type(conn, &step.problem_type)?;
-        problem_types.insert(step.problem_type.clone(), problem_type.clone());
-        let (authored, starter_files) = filtered_author_files(step, &problem_type, step_number)?;
-        let mut student_owned_paths = prior_solution_paths.clone();
-        student_owned_paths.extend(starter_files.keys().cloned());
-        let regular_files = authored
-            .iter()
-            .filter(|(path, _)| {
-                !student_owned_paths.contains(*path) && !problem_type.files.contains_key(*path)
-            })
-            .map(|(path, content)| (path.clone(), content.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let solution_files = authored
-            .iter()
-            .filter(|(path, _)| student_owned_paths.contains(*path))
-            .map(|(path, content)| (path.clone(), content.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let missing = student_owned_paths
-            .iter()
-            .filter(|path| !solution_files.contains_key(*path))
-            .cloned()
-            .collect::<Vec<_>>();
-        if !missing.is_empty() {
-            return Err(AppError::BadRequest(format!(
-                "step {} is missing solution files for student-owned paths: {}",
-                step_number,
-                missing.join(", ")
-            )));
-        }
-        let whitelist = solution_files.keys().map(|path| (path.clone(), true)).collect();
-        problem_steps.push(ProblemStep {
-            problem_id: draft.problem_id.clone(),
-            step: step_number,
-            problem_type: step.problem_type.clone(),
-            note: step.note.clone(),
-            weight: step_weight as f64,
-            files: regular_files.clone(),
-            whitelist,
-            starter_files: starter_files.clone(),
-        });
-        let commit_action = if action_filter.is_empty() { "grade" } else { action_filter };
-        let commit = Commit {
-            id: 0,
-            assignment: Some(AssignmentKey {
-                user_id: current_user.user_id.clone(),
-                course_id: String::new(),
-                problem_set_id: draft.problem_id.clone(),
-            }),
-            problem_id: draft.problem_id.clone(),
-            step: step_number,
-            action: commit_action.to_owned(),
-            note: "author validation".to_owned(),
-            files: solution_files.clone(),
-            transcript: Vec::new(),
-            report_card: None,
-            score: 0.0,
-            created_at: Some(timestamp(now)),
-            updated_at: Some(timestamp(now)),
-        };
-        solution_commits.push(commit.clone());
-        let actions = validation_actions(&problem_type, action_filter)?;
-        for (action_name, action) in actions {
-            let mut runtime_files = regular_files.clone();
-            runtime_files.extend(problem_type.files.clone());
-            runtime_files.extend(solution_files.clone());
-            let bundle = RuntimeBundle {
-                hostname: hostname.clone(),
-                user_id: current_user.user_id.clone(),
-                assignment: commit.assignment.clone(),
-                problem_id: draft.problem_id.clone(),
-                problem_note: draft.problem_note.clone(),
-                problem_options: draft.problem_options.clone(),
-                step_number,
-                total_steps: draft.steps.len() as i64,
-                action: action_name,
-                container: problem_type.container.clone(),
-                command: action.command,
-                parser: action.parser,
-                limits: Some(RuntimeLimits {
-                    max_cpu: action.max_cpu,
-                    max_fd: action.max_fd,
-                    max_file_size: action.max_file_size,
-                    max_memory: action.max_memory,
-                    max_threads: action.max_threads,
-                }),
-                files: runtime_files,
-                commit: Some(commit.clone()),
-                starter_files: starter_files.clone(),
-            };
-            signed_validation_bundles
-                .push(encode_signed_runtime_bundle(&bundle, &config.daycare_secret)?);
-        }
-        prior_solution_paths = solution_files.keys().cloned().collect();
-    }
-    Ok(ProblemBundle {
-        problem: Some(Problem {
-            problem_id: draft.problem_id.clone(),
-            problem_note: draft.problem_note.clone(),
-            problem_tags: draft.problem_tags.clone(),
-            problem_options: draft.problem_options.clone(),
-            created_at: Some(timestamp(now)),
-            updated_at: Some(timestamp(now)),
-        }),
-        problem_steps,
-        problem_types,
-        hostname,
-        user_id: current_user.user_id.clone(),
-        solution_commits,
-        signed_validation_bundles,
-    })
-}
-
-fn validation_actions(
-    problem_type: &ProblemType,
-    action_filter: &str,
-) -> AppResult<Vec<(String, ProblemTypeAction)>> {
-    if action_filter.is_empty() {
-        return problem_type
-            .actions
-            .get("grade")
-            .cloned()
-            .map(|action| vec![("grade".to_owned(), action)])
-            .ok_or_else(|| AppError::BadRequest("problem type has no grade action".to_owned()));
-    }
-    problem_type
-        .actions
-        .get(action_filter)
-        .cloned()
-        .map(|action| vec![(action_filter.to_owned(), action)])
-        .ok_or_else(|| {
-            AppError::BadRequest(format!("problem type has no action {action_filter:?}"))
-        })
-}
-
 fn filtered_author_files(
     step: &crate::proto::AuthorProblemStepDraft,
     problem_type: &ProblemType,
@@ -667,247 +503,6 @@ fn file_vec_to_map(files: &[crate::proto::AuthorFile]) -> AppResult<FileMap> {
     Ok(out)
 }
 
-pub fn save_problem(
-    conn: &Connection,
-    current_user: &UserRow,
-    mode: i32,
-    bundle: &ProblemBundle,
-    config: &ServerConfig,
-) -> AppResult<ProblemBundle> {
-    let problem = bundle
-        .problem
-        .as_ref()
-        .ok_or_else(|| AppError::BadRequest("problem is required".to_owned()))?;
-    if bundle.user_id != current_user.user_id {
-        return Err(AppError::BadRequest("bundle must include user's ID".to_owned()));
-    }
-    if bundle.problem_steps.is_empty() {
-        return Err(AppError::BadRequest("problem must include at least one step".to_owned()));
-    }
-    if bundle.solution_commits.len() != bundle.problem_steps.len() {
-        return Err(AppError::BadRequest(
-            "problem must include one solution commit per step".to_owned(),
-        ));
-    }
-    validate_save_mode(conn, mode, "problems", "problem_id", &problem.problem_id)?;
-    if mode == SaveMode::Update as i32 {
-        validate_assigned_problem_shape(conn, &problem.problem_id, &bundle.problem_steps)?;
-    }
-    let validated_commits = verify_validation_bundles(bundle, config, &current_user.user_id)?;
-    let existing_created = if mode == SaveMode::Update as i32 {
-        conn.query_row(
-            "SELECT problem_created_at FROM problems WHERE problem_id = ?",
-            params![problem.problem_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .map(|raw| parse_db_time(&raw))
-        .transpose()?
-    } else {
-        None
-    };
-    let created = existing_created.unwrap_or(
-        problem.created_at.as_ref().map(timestamp_to_utc).transpose()?.unwrap_or_else(now_utc),
-    );
-    let updated =
-        problem.updated_at.as_ref().map(timestamp_to_utc).transpose()?.unwrap_or_else(now_utc);
-    conn.execute(
-        "INSERT INTO problems(problem_id, problem_note, problem_tags, problem_options, problem_created_at, problem_updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(problem_id) DO UPDATE SET problem_note = excluded.problem_note, problem_tags = excluded.problem_tags, problem_options = excluded.problem_options, problem_updated_at = excluded.problem_updated_at",
-        params![
-            problem.problem_id,
-            problem.problem_note,
-            serde_json::to_string(&problem.problem_tags)?,
-            serde_json::to_string(&problem.problem_options)?,
-            db_time(created),
-            db_time(updated),
-        ],
-    )?;
-    for (index, step) in bundle.problem_steps.iter().enumerate() {
-        let step_number = (index + 1) as i64;
-        if step.step != step_number {
-            return Err(AppError::BadRequest(format!(
-                "expected step {step_number}, found {}",
-                step.step
-            )));
-        }
-        let step_weight =
-            require_positive_integer_weight(step.weight, &format!("step {step_number} weight"))?;
-        conn.execute(
-            "INSERT INTO problem_steps(problem_id, step_number, problem_type, step_note, step_weight)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(problem_id, step_number) DO UPDATE SET
-                problem_type = excluded.problem_type,
-                step_note = excluded.step_note,
-                step_weight = excluded.step_weight",
-            params![problem.problem_id, step_number, step.problem_type, step.note, step_weight],
-        )?;
-        insert_step_files(conn, &problem.problem_id, step_number, "regular", &step.files)?;
-        insert_step_files(conn, &problem.problem_id, step_number, "starter", &step.starter_files)?;
-        insert_step_files(
-            conn,
-            &problem.problem_id,
-            step_number,
-            "solution",
-            &validated_commits[index].files,
-        )?;
-    }
-    if mode == SaveMode::Update as i32 {
-        conn.execute(
-            "DELETE FROM problem_steps WHERE problem_id = ? AND step_number > ?",
-            params![problem.problem_id, bundle.problem_steps.len() as i64],
-        )?;
-    }
-    if mode == SaveMode::Create as i32 {
-        create_default_problem_set(conn, problem)?;
-    }
-    let mut saved = bundle.clone();
-    saved.user_id = current_user.user_id.clone();
-    if let Some(problem) = &mut saved.problem {
-        problem.created_at = Some(timestamp(created));
-    }
-    Ok(saved)
-}
-
-fn verify_validation_bundles(
-    bundle: &ProblemBundle,
-    config: &ServerConfig,
-    current_user_id: &str,
-) -> AppResult<Vec<Commit>> {
-    if bundle.signed_validation_bundles.len() != bundle.problem_steps.len() {
-        return Err(AppError::BadRequest("missing validation bundles".to_owned()));
-    }
-    let mut validated = Vec::new();
-    for (index, signed) in bundle.signed_validation_bundles.iter().enumerate() {
-        let step_number = (index + 1) as i64;
-        let runtime = decode_signed_runtime_bundle(signed, &config.daycare_secret)?;
-        let expected = expected_validation_runtime(bundle, index)?;
-        let commit = runtime.commit.as_ref().ok_or_else(|| {
-            AppError::BadRequest("validation bundle commit is missing".to_owned())
-        })?;
-        if runtime.user_id != current_user_id {
-            return Err(AppError::BadRequest(format!(
-                "step {step_number} validation user mismatch"
-            )));
-        }
-        let problem = bundle
-            .problem
-            .as_ref()
-            .ok_or_else(|| AppError::BadRequest("problem is required".to_owned()))?;
-        if runtime.problem_id != problem.problem_id {
-            return Err(AppError::BadRequest(format!(
-                "step {step_number} validation problem mismatch"
-            )));
-        }
-        if runtime.step_number != step_number {
-            return Err(AppError::BadRequest(format!(
-                "step {step_number} validation step mismatch"
-            )));
-        }
-        if runtime.total_steps != bundle.problem_steps.len() as i64 {
-            return Err(AppError::BadRequest(format!(
-                "step {step_number} validation total step mismatch"
-            )));
-        }
-        if runtime.action != "grade" || commit.action != "grade" {
-            return Err(AppError::BadRequest(format!(
-                "step {step_number} validation must be a grade action"
-            )));
-        }
-        if commit.problem_id != problem.problem_id {
-            return Err(AppError::BadRequest(format!(
-                "step {step_number} validated commit problem mismatch"
-            )));
-        }
-        if commit.step != step_number {
-            return Err(AppError::BadRequest(format!(
-                "step {step_number} validated commit step mismatch"
-            )));
-        }
-        if commit.files != bundle.solution_commits[index].files {
-            return Err(AppError::BadRequest(format!(
-                "step {step_number} validated solution files mismatch"
-            )));
-        }
-        if runtime.files != expected.files {
-            return Err(AppError::BadRequest(format!(
-                "step {step_number} validated runtime files mismatch"
-            )));
-        }
-        if runtime.starter_files != bundle.problem_steps[index].starter_files {
-            return Err(AppError::BadRequest(format!(
-                "step {step_number} validated starter files mismatch"
-            )));
-        }
-        let report = commit.report_card.as_ref().ok_or_else(|| {
-            AppError::BadRequest("validation bundle report card is missing".to_owned())
-        })?;
-        if !report.passed || commit.score != 1.0 {
-            return Err(AppError::BadRequest("validation bundle did not pass".to_owned()));
-        }
-        validated.push(commit.clone());
-    }
-    Ok(validated)
-}
-
-fn expected_validation_runtime(bundle: &ProblemBundle, index: usize) -> AppResult<RuntimeBundle> {
-    let problem = bundle
-        .problem
-        .as_ref()
-        .ok_or_else(|| AppError::BadRequest("problem is required".to_owned()))?;
-    let step = bundle
-        .problem_steps
-        .get(index)
-        .ok_or_else(|| AppError::BadRequest("problem step is missing".to_owned()))?;
-    let commit = bundle
-        .solution_commits
-        .get(index)
-        .ok_or_else(|| AppError::BadRequest("solution commit is missing".to_owned()))?;
-    let problem_type = bundle
-        .problem_types
-        .get(&step.problem_type)
-        .ok_or_else(|| AppError::BadRequest("problem type is missing".to_owned()))?;
-    let action_name = if commit.action.is_empty() { "grade" } else { commit.action.as_str() };
-    let action = problem_type.actions.get(action_name).ok_or_else(|| {
-        AppError::BadRequest(format!(
-            "action {action_name:?} not defined for problem type {:?}",
-            problem_type.problem_type
-        ))
-    })?;
-    let mut runtime_files = step.files.clone();
-    runtime_files.extend(problem_type.files.clone());
-    runtime_files.extend(commit.files.clone());
-    let mut runtime_commit = commit.clone();
-    runtime_commit.problem_id = problem.problem_id.clone();
-    runtime_commit.step = step.step;
-    runtime_commit.action = action_name.to_owned();
-    Ok(RuntimeBundle {
-        hostname: bundle.hostname.clone(),
-        user_id: bundle.user_id.clone(),
-        assignment: runtime_commit.assignment.clone(),
-        problem_id: problem.problem_id.clone(),
-        problem_note: problem.problem_note.clone(),
-        problem_options: problem.problem_options.clone(),
-        step_number: step.step,
-        total_steps: bundle.problem_steps.len() as i64,
-        action: action_name.to_owned(),
-        container: problem_type.container.clone(),
-        command: action.command.clone(),
-        parser: action.parser.clone(),
-        limits: Some(RuntimeLimits {
-            max_cpu: action.max_cpu,
-            max_fd: action.max_fd,
-            max_file_size: action.max_file_size,
-            max_memory: action.max_memory,
-            max_threads: action.max_threads,
-        }),
-        files: runtime_files,
-        commit: Some(runtime_commit),
-        starter_files: step.starter_files.clone(),
-    })
-}
-
 fn validate_save_mode(
     conn: &Connection,
     mode: i32,
@@ -934,7 +529,7 @@ fn validate_save_mode(
 fn validate_assigned_problem_shape(
     conn: &Connection,
     problem_id: &str,
-    new_steps: &[ProblemStep],
+    new_steps: &[PreparedStep],
 ) -> AppResult<()> {
     let old_steps = conn
         .prepare(
@@ -1060,14 +655,14 @@ fn insert_step_files(
     Ok(())
 }
 
-fn create_default_problem_set(conn: &Connection, problem: &Problem) -> AppResult<()> {
-    let created =
-        problem.created_at.as_ref().map(timestamp_to_utc).transpose()?.unwrap_or_else(now_utc);
-    let updated =
-        problem.updated_at.as_ref().map(timestamp_to_utc).transpose()?.unwrap_or_else(now_utc);
+fn create_default_problem_set(
+    conn: &Connection,
+    problem: &PreparedProblemMetadata,
+) -> AppResult<()> {
+    let now = db_time(problem.prepared_at);
     conn.execute(
         "INSERT INTO problem_sets(problem_set_id, problem_set_note, problem_set_tags, continues_problem_set_id, problem_set_created_at, problem_set_updated_at) VALUES (?, ?, ?, NULL, ?, ?)",
-        params![problem.problem_id, problem.problem_note, serde_json::to_string(&problem.problem_tags)?, db_time(created), db_time(updated)],
+        params![problem.problem_id, problem.problem_note, serde_json::to_string(&problem.problem_tags)?, now, now],
     )?;
     conn.execute(
         "INSERT INTO problem_set_problems(problem_set_id, problem_id, problem_weight, first_step, last_step) VALUES (?, ?, 1, NULL, NULL)",
@@ -1238,95 +833,6 @@ pub fn save_workspace_commit(
     }
     save_commit_core(conn, current_user, commit, ip_allowed, false, CommitPersistence::FilesOnly)
         .map(|result| (result.save_status, result.problem_note))
-}
-
-pub fn save_ungraded_commit(
-    conn: &Connection,
-    current_user: &UserRow,
-    grading: &GradingCommit,
-    ip_allowed: bool,
-    select_daycare_host: impl Fn(&BTreeSet<String>) -> AppResult<String>,
-) -> AppResult<CommitResult> {
-    if grading.user_id != current_user.user_id {
-        return Err(AppError::BadRequest("bundle must include user's ID".to_owned()));
-    }
-    let mut commit = grading
-        .commit
-        .clone()
-        .ok_or_else(|| AppError::BadRequest("commit is required".to_owned()))?;
-    let action_name = commit.action.clone();
-    commit.transcript.clear();
-    commit.report_card = None;
-    commit.score = 0.0;
-    let mut persisted_commit = commit.clone();
-    persisted_commit.action.clear();
-    let result = save_commit_core(
-        conn,
-        current_user,
-        &persisted_commit,
-        ip_allowed,
-        false,
-        CommitPersistence::FilesOnly,
-    )?;
-    let key = commit
-        .assignment
-        .as_ref()
-        .ok_or_else(|| AppError::BadRequest("assignment is required".to_owned()))?;
-    let context = load_grading_context(conn, key, &commit.problem_id, commit.step)?;
-    let action = load_action(conn, &context.problem_type, &action_name)?;
-    let hostname = if grading.hostname.is_empty() {
-        select_daycare_host(&BTreeSet::from([context.problem_type.clone()]))?
-    } else {
-        grading.hostname.clone()
-    };
-    let mut runtime_files = context.regular_files;
-    runtime_files.extend(context.problem_type_files);
-    runtime_files.extend(commit.files.clone());
-    let bundle = RuntimeBundle {
-        hostname,
-        user_id: current_user.user_id.clone(),
-        assignment: commit.assignment.clone(),
-        problem_id: commit.problem_id.clone(),
-        problem_note: context.problem_note.clone(),
-        problem_options: context.problem_options,
-        step_number: commit.step,
-        total_steps: context.total_steps,
-        action: action_name,
-        container: context.container,
-        command: action.command,
-        parser: action.parser,
-        limits: Some(RuntimeLimits {
-            max_cpu: action.max_cpu,
-            max_fd: action.max_fd,
-            max_file_size: action.max_file_size,
-            max_memory: action.max_memory,
-            max_threads: action.max_threads,
-        }),
-        files: runtime_files,
-        commit: Some(commit),
-        starter_files: context.starter_files,
-    };
-    Ok(CommitResult { bundle, save_status: result.save_status, locked: result.locked })
-}
-
-pub fn save_graded_commit(
-    conn: &Connection,
-    current_user: &UserRow,
-    signed: &SignedRuntimeBundle,
-    config: &ServerConfig,
-    ip_allowed: bool,
-) -> AppResult<CommitResult> {
-    let runtime = decode_signed_runtime_bundle(signed, &config.daycare_secret)?;
-    if runtime.user_id != current_user.user_id {
-        return Err(AppError::BadRequest("bundle must include user's ID".to_owned()));
-    }
-    let commit = runtime
-        .commit
-        .as_ref()
-        .ok_or_else(|| AppError::BadRequest("commit is required".to_owned()))?;
-    let result =
-        save_commit_core(conn, current_user, commit, ip_allowed, true, CommitPersistence::Full)?;
-    Ok(CommitResult { bundle: runtime, save_status: result.save_status, locked: result.locked })
 }
 
 struct SaveCoreResult {
@@ -1573,7 +1079,6 @@ struct GradingContext {
     total_steps: i64,
     whitelist: BTreeSet<String>,
     regular_files: FileMap,
-    starter_files: FileMap,
     problem_type_files: FileMap,
 }
 
@@ -1608,7 +1113,6 @@ fn load_grading_context(
         total_steps: row.4,
         whitelist: student_owned_paths_from_whitelist_json(&row.5)?,
         regular_files: crate::store::load_step_files(conn, problem_id, step, "regular", true)?,
-        starter_files: crate::store::load_step_files(conn, problem_id, step, "starter", true)?,
         problem_type_files: crate::store::load_problem_type_files(conn, &row.2)?,
     })
 }
@@ -1642,7 +1146,6 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::config::{IpFilterConfig, ServerConfig};
     use crate::db::open_test_connection as open_connection;
     use crate::proto::{
         AuthorFile, AuthorProblemStepDraft, ProblemSet, ProblemSetProblem, ReportCard,
@@ -1716,18 +1219,7 @@ mod tests {
         let current_user = student_user();
         let commit = commit_for_student("grade", "grind grade", b"new");
 
-        let result = save_ungraded_commit(
-            &conn,
-            &current_user,
-            &GradingCommit {
-                hostname: String::new(),
-                user_id: "u1".to_owned(),
-                commit: Some(commit),
-            },
-            true,
-            |_| Ok("daycare".to_owned()),
-        )
-        .unwrap();
+        let result = prepare_test_action(&conn, &current_user, commit).unwrap();
 
         assert_eq!(result.bundle.action, "grade");
         assert_eq!(result.bundle.commit.as_ref().unwrap().action, "grade");
@@ -1739,30 +1231,6 @@ mod tests {
     }
 
     #[test]
-    fn ungraded_commit_honors_explicit_daycare_hostname() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = open_connection(&dir.path().join("db.sqlite")).unwrap();
-        seed_grading_fixture(&conn);
-        let current_user = student_user();
-        let commit = commit_for_student("grade", "grind grade", b"new");
-
-        let result = save_ungraded_commit(
-            &conn,
-            &current_user,
-            &GradingCommit {
-                hostname: "explicit-daycare".to_owned(),
-                user_id: "u1".to_owned(),
-                commit: Some(commit),
-            },
-            true,
-            |_| Err(AppError::Internal("host selection should not be consulted".to_owned())),
-        )
-        .unwrap();
-
-        assert_eq!(result.bundle.hostname, "explicit-daycare");
-    }
-
-    #[test]
     fn ungraded_action_preserves_existing_passing_grade_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let conn = open_connection(&dir.path().join("db.sqlite")).unwrap();
@@ -1771,18 +1239,7 @@ mod tests {
         let current_user = student_user();
         let commit = commit_for_student("demo", "grind action demo", b"changed");
 
-        let result = save_ungraded_commit(
-            &conn,
-            &current_user,
-            &GradingCommit {
-                hostname: String::new(),
-                user_id: "u1".to_owned(),
-                commit: Some(commit),
-            },
-            true,
-            |_| Ok("daycare".to_owned()),
-        )
-        .unwrap();
+        let result = prepare_test_action(&conn, &current_user, commit).unwrap();
 
         assert_eq!(result.bundle.action, "demo");
         let row = stored_commit(&conn);
@@ -1805,21 +1262,9 @@ mod tests {
         )
         .unwrap();
         let current_user = student_user();
-        let config = test_config();
         let commit = commit_for_student("grade", "grind grade", b"locked");
 
-        let ungraded = save_ungraded_commit(
-            &conn,
-            &current_user,
-            &GradingCommit {
-                hostname: String::new(),
-                user_id: "u1".to_owned(),
-                commit: Some(commit.clone()),
-            },
-            true,
-            |_| Ok("daycare".to_owned()),
-        )
-        .unwrap();
+        let ungraded = prepare_test_action(&conn, &current_user, commit).unwrap();
 
         assert_eq!(ungraded.save_status, CommitSaveStatus::Saved as i32);
         assert!(ungraded.locked);
@@ -1828,8 +1273,7 @@ mod tests {
 
         let mut runtime = ungraded.bundle;
         mark_runtime_passed(&mut runtime);
-        let signed = encode_signed_runtime_bundle(&runtime, &config.daycare_secret).unwrap();
-        let graded = save_graded_commit(&conn, &current_user, &signed, &config, true).unwrap();
+        let graded = save_local_grade(&conn, &current_user, runtime, true).unwrap();
 
         assert_eq!(graded.save_status, CommitSaveStatus::Saved as i32);
         assert!(graded.locked);
@@ -1850,7 +1294,6 @@ mod tests {
         let conn = open_connection(&dir.path().join("db.sqlite")).unwrap();
         seed_grading_fixture(&conn);
         let current_user = student_user();
-        let config = test_config();
         let mut commit = commit_for_student("grade", "grind grade", b"new");
         commit.report_card = Some(ReportCard {
             passed: false,
@@ -1864,17 +1307,8 @@ mod tests {
             }],
         });
         commit.score = 0.5;
-        let signed = encode_signed_runtime_bundle(
-            &RuntimeBundle {
-                user_id: "u1".to_owned(),
-                commit: Some(commit),
-                ..RuntimeBundle::default()
-            },
-            &config.daycare_secret,
-        )
-        .unwrap();
-
-        let result = save_graded_commit(&conn, &current_user, &signed, &config, true).unwrap();
+        let runtime = RuntimeBundle { commit: Some(commit), ..RuntimeBundle::default() };
+        let result = save_local_grade(&conn, &current_user, runtime, true).unwrap();
 
         assert_eq!(result.save_status, CommitSaveStatus::Saved as i32);
         let report: String =
@@ -1897,18 +1331,7 @@ mod tests {
         let current_user = load_user(&conn, "instructor");
         let commit = commit_for_student("demo", "inspect", b"instructor changed");
 
-        let result = save_ungraded_commit(
-            &conn,
-            &current_user,
-            &GradingCommit {
-                hostname: String::new(),
-                user_id: "instructor".to_owned(),
-                commit: Some(commit),
-            },
-            true,
-            |_| Ok("daycare".to_owned()),
-        )
-        .unwrap();
+        let result = prepare_test_action(&conn, &current_user, commit).unwrap();
 
         assert_eq!(result.save_status, CommitSaveStatus::NotSavedNotOwner as i32);
         assert_eq!(result.bundle.user_id, "instructor");
@@ -1983,134 +1406,11 @@ mod tests {
     }
 
     #[test]
-    fn graded_commit_rejects_runtime_for_different_user() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = open_connection(&dir.path().join("db.sqlite")).unwrap();
-        seed_grading_fixture(&conn);
-        let config = test_config();
-        let current_user = student_user();
-        let runtime = RuntimeBundle {
-            user_id: "u2".to_owned(),
-            commit: Some(commit_for_student("grade", "done", b"ok")),
-            ..RuntimeBundle::default()
-        };
-        let signed = encode_signed_runtime_bundle(&runtime, &config.daycare_secret).unwrap();
-
-        assert!(save_graded_commit(&conn, &current_user, &signed, &config, true).is_err());
-    }
-
-    #[test]
-    fn save_problem_rejects_validation_with_different_solution_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = open_connection(&dir.path().join("db.sqlite")).unwrap();
-        seed_problem_type(&conn);
-        let current_user = author_user();
-        let config = test_config();
-        let mut bundle = prepared_author_bundle(&conn, &current_user, &config);
-        sign_passing_validations(&mut bundle, &config);
-        bundle.solution_commits[0].files.insert("answer.txt".to_owned(), b"tampered".to_vec());
-
-        assert!(
-            save_problem(&conn, &current_user, SaveMode::Create as i32, &bundle, &config).is_err()
-        );
-    }
-
-    #[test]
-    fn save_problem_rejects_validation_with_different_runtime_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = open_connection(&dir.path().join("db.sqlite")).unwrap();
-        seed_problem_type(&conn);
-        let current_user = author_user();
-        let config = test_config();
-        let mut bundle = prepared_author_bundle(&conn, &current_user, &config);
-        let mut runtime = decode_signed_runtime_bundle(
-            &bundle.signed_validation_bundles[0],
-            &config.daycare_secret,
-        )
-        .unwrap();
-        runtime.files.insert("extra.txt".to_owned(), b"extra".to_vec());
-        mark_runtime_passed(&mut runtime);
-        bundle.signed_validation_bundles[0] =
-            encode_signed_runtime_bundle(&runtime, &config.daycare_secret).unwrap();
-
-        assert!(
-            save_problem(&conn, &current_user, SaveMode::Create as i32, &bundle, &config).is_err()
-        );
-    }
-
-    #[test]
-    fn save_problem_rejects_extra_or_wrongly_signed_validation_bundles() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = open_connection(&dir.path().join("db.sqlite")).unwrap();
-        seed_problem_type(&conn);
-        let current_user = author_user();
-        let config = test_config();
-        let mut bundle = prepared_author_bundle(&conn, &current_user, &config);
-        sign_passing_validations(&mut bundle, &config);
-        bundle.signed_validation_bundles.push(bundle.signed_validation_bundles[0].clone());
-        assert!(
-            save_problem(&conn, &current_user, SaveMode::Create as i32, &bundle, &config).is_err()
-        );
-
-        let mut bundle = prepared_author_bundle(&conn, &current_user, &config);
-        let mut runtime = decode_signed_runtime_bundle(
-            &bundle.signed_validation_bundles[0],
-            &config.daycare_secret,
-        )
-        .unwrap();
-        mark_runtime_passed(&mut runtime);
-        bundle.signed_validation_bundles[0] =
-            encode_signed_runtime_bundle(&runtime, "wrong-secret").unwrap();
-        assert!(
-            save_problem(&conn, &current_user, SaveMode::Create as i32, &bundle, &config).is_err()
-        );
-    }
-
-    #[test]
-    fn save_problem_rejects_non_grade_or_partial_validation_success() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = open_connection(&dir.path().join("db.sqlite")).unwrap();
-        seed_problem_type(&conn);
-        let current_user = author_user();
-        let config = test_config();
-
-        let mut bundle = prepared_author_bundle(&conn, &current_user, &config);
-        let mut runtime = decode_signed_runtime_bundle(
-            &bundle.signed_validation_bundles[0],
-            &config.daycare_secret,
-        )
-        .unwrap();
-        mark_runtime_passed(&mut runtime);
-        runtime.commit.as_mut().unwrap().score = 0.5;
-        bundle.signed_validation_bundles[0] =
-            encode_signed_runtime_bundle(&runtime, &config.daycare_secret).unwrap();
-        assert!(
-            save_problem(&conn, &current_user, SaveMode::Create as i32, &bundle, &config).is_err()
-        );
-
-        let mut bundle = prepared_author_bundle(&conn, &current_user, &config);
-        let mut runtime = decode_signed_runtime_bundle(
-            &bundle.signed_validation_bundles[0],
-            &config.daycare_secret,
-        )
-        .unwrap();
-        mark_runtime_passed(&mut runtime);
-        runtime.action = "demo".to_owned();
-        runtime.commit.as_mut().unwrap().action = "demo".to_owned();
-        bundle.signed_validation_bundles[0] =
-            encode_signed_runtime_bundle(&runtime, &config.daycare_secret).unwrap();
-        assert!(
-            save_problem(&conn, &current_user, SaveMode::Create as i32, &bundle, &config).is_err()
-        );
-    }
-
-    #[test]
     fn save_problem_update_replaces_author_material_without_deleting_existing_commits() {
         let dir = tempfile::tempdir().unwrap();
         let conn = open_connection(&dir.path().join("db.sqlite")).unwrap();
         seed_problem_type(&conn);
         let current_user = author_user();
-        let config = test_config();
         let create_draft = AuthorProblemDraft {
             problem_id: "new-problem".to_owned(),
             problem_note: "New problem".to_owned(),
@@ -2128,10 +1428,8 @@ mod tests {
             }],
             ..AuthorProblemDraft::default()
         };
-        let mut create =
-            prepared_author_bundle_from_draft(&conn, &current_user, &config, create_draft);
-        sign_passing_validations(&mut create, &config);
-        save_problem(&conn, &current_user, SaveMode::Create as i32, &create, &config).unwrap();
+        let create = prepare_test_problem(&conn, &current_user, create_draft);
+        save_test_problem(&conn, SaveMode::Create, &create).unwrap();
         let original_created_at: String = conn
             .query_row(
                 "SELECT problem_created_at FROM problems WHERE problem_id = 'new-problem'",
@@ -2186,15 +1484,17 @@ mod tests {
             }],
             ..AuthorProblemDraft::default()
         };
-        let mut update =
-            prepared_author_bundle_from_draft(&conn, &current_user, &config, update_draft);
-        sign_passing_validations(&mut update, &config);
-        let saved =
-            save_problem(&conn, &current_user, SaveMode::Update as i32, &update, &config).unwrap();
+        let update = prepare_test_problem(&conn, &current_user, update_draft);
+        save_test_problem(&conn, SaveMode::Update, &update).unwrap();
 
         assert_eq!(
-            saved.problem.unwrap().created_at.unwrap(),
-            timestamp(parse_db_time(&original_created_at).unwrap())
+            conn.query_row(
+                "SELECT problem_created_at FROM problems WHERE problem_id = 'new-problem'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            original_created_at
         );
         let commit_count: i64 = conn
             .query_row(
@@ -2250,7 +1550,6 @@ mod tests {
         commit.assignment.as_mut().unwrap().problem_set_id = "slice".to_owned();
         persist_commit(&conn, &commit, CommitPersistence::Full).unwrap();
         let user = author_user();
-        let config = test_config();
         let bundle = |count: i64| {
             let draft = AuthorProblemDraft {
                 problem_id: "p1".to_owned(),
@@ -2271,12 +1570,11 @@ mod tests {
                     .collect(),
                 ..Default::default()
             };
-            let mut bundle = prepared_author_bundle_from_draft(&conn, &user, &config, draft);
-            sign_passing_validations(&mut bundle, &config);
+            let bundle = prepare_test_problem(&conn, &user, draft);
             bundle
         };
-        save_problem(&conn, &user, SaveMode::Update as i32, &bundle(3), &config).unwrap();
-        save_problem(&conn, &user, SaveMode::Update as i32, &bundle(1), &config).unwrap();
+        save_test_problem(&conn, SaveMode::Update, &bundle(3)).unwrap();
+        save_test_problem(&conn, SaveMode::Update, &bundle(1)).unwrap();
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM problem_steps WHERE problem_id = 'p1'", [], |row| {
                 row.get(0)
@@ -2297,9 +1595,9 @@ mod tests {
         seed_assignment(&conn, "assigned-slice");
         insert_problem_set(&conn, "future-slice", None, &[("p1", 3, 4)]);
 
-        let steps = |count: i64| -> Vec<ProblemStep> {
+        let steps = |count: i64| -> Vec<PreparedStep> {
             (1..=count)
-                .map(|step| ProblemStep {
+                .map(|step| PreparedStep {
                     step,
                     problem_type: "python".to_owned(),
                     ..Default::default()
@@ -2362,7 +1660,6 @@ mod tests {
         insert_problem_set(&conn, "ps1", None, &[("p1", 0, 0)]);
         seed_assignment(&conn, "ps1");
         let current_user = author_user();
-        let config = test_config();
 
         let added_step = AuthorProblemDraft {
             problem_id: "p1".to_owned(),
@@ -2387,16 +1684,9 @@ mod tests {
             ],
             ..AuthorProblemDraft::default()
         };
-        let added_step_bundle =
-            prepared_author_bundle_from_draft(&conn, &current_user, &config, added_step);
+        let added_step_bundle = prepare_test_problem(&conn, &current_user, added_step);
         assert!(matches!(
-            save_problem(
-                &conn,
-                &current_user,
-                SaveMode::Update as i32,
-                &added_step_bundle,
-                &config,
-            ),
+            save_test_problem(&conn, SaveMode::Update, &added_step_bundle),
             Err(AppError::Conflict(_))
         ));
 
@@ -2413,16 +1703,9 @@ mod tests {
             }],
             ..AuthorProblemDraft::default()
         };
-        let changed_type_bundle =
-            prepared_author_bundle_from_draft(&conn, &current_user, &config, changed_type);
+        let changed_type_bundle = prepare_test_problem(&conn, &current_user, changed_type);
         assert!(matches!(
-            save_problem(
-                &conn,
-                &current_user,
-                SaveMode::Update as i32,
-                &changed_type_bundle,
-                &config,
-            ),
+            save_test_problem(&conn, SaveMode::Update, &changed_type_bundle),
             Err(AppError::Conflict(_))
         ));
     }
@@ -2459,7 +1742,6 @@ mod tests {
         let conn = open_connection(&dir.path().join("db.sqlite")).unwrap();
         seed_problem_type(&conn);
         let current_user = author_user();
-        let config = test_config();
         let draft = AuthorProblemDraft {
             problem_id: "ignored".to_owned(),
             problem_note: "Ignored files".to_owned(),
@@ -2479,18 +1761,9 @@ mod tests {
             ..AuthorProblemDraft::default()
         };
 
-        let bundle =
-            prepare_problem(
-                &conn,
-                &current_user,
-                &draft,
-                "",
-                &config,
-                |_| Ok("daycare".to_owned()),
-            )
-            .unwrap();
+        let bundle = prepare_test_problem(&conn, &current_user, draft);
 
-        let files = &bundle.problem_steps[0].files;
+        let files = &bundle.steps[0].files;
         assert!(!files.contains_key("src/drop.tmp"));
         assert!(files.contains_key("src/important.tmp"));
     }
@@ -2501,7 +1774,6 @@ mod tests {
         let conn = open_connection(&dir.path().join("db.sqlite")).unwrap();
         seed_problem_type(&conn);
         let current_user = author_user();
-        let config = test_config();
         let draft = AuthorProblemDraft {
             problem_id: "ignored-starter".to_owned(),
             problem_note: "Ignored starter".to_owned(),
@@ -2519,20 +1791,11 @@ mod tests {
             ..AuthorProblemDraft::default()
         };
 
-        let bundle =
-            prepare_problem(
-                &conn,
-                &current_user,
-                &draft,
-                "",
-                &config,
-                |_| Ok("daycare".to_owned()),
-            )
-            .unwrap();
+        let bundle = prepare_test_problem(&conn, &current_user, draft);
 
-        assert!(bundle.problem_steps[0].starter_files.is_empty());
-        assert!(bundle.problem_steps[0].files.contains_key("answer.txt"));
-        assert!(bundle.solution_commits[0].files.is_empty());
+        assert!(bundle.steps[0].starter_files.is_empty());
+        assert!(bundle.steps[0].files.contains_key("answer.txt"));
+        assert!(bundle.runtimes[0].commit.as_ref().unwrap().files.is_empty());
     }
 
     #[test]
@@ -2541,7 +1804,6 @@ mod tests {
         let conn = open_connection(&dir.path().join("db.sqlite")).unwrap();
         seed_problem_type(&conn);
         let current_user = author_user();
-        let config = test_config();
         let draft = AuthorProblemDraft {
             problem_id: "conflict".to_owned(),
             problem_note: "Conflict".to_owned(),
@@ -2557,9 +1819,14 @@ mod tests {
         };
 
         assert!(
-            prepare_problem(&conn, &current_user, &draft, "", &config, |_| {
-                Ok("daycare".to_owned())
-            })
+            prepare_local_problem(
+                &conn,
+                &current_user,
+                &draft,
+                "grade",
+                None,
+                &["python".to_owned()]
+            )
             .is_err()
         );
     }
@@ -2570,7 +1837,6 @@ mod tests {
         let conn = open_connection(&dir.path().join("db.sqlite")).unwrap();
         seed_problem_type(&conn);
         let current_user = author_user();
-        let config = test_config();
         let draft = AuthorProblemDraft {
             problem_id: "new-problem".to_owned(),
             problem_note: "New problem".to_owned(),
@@ -2585,15 +1851,16 @@ mod tests {
             ..AuthorProblemDraft::default()
         };
 
-        let bundle = prepare_problem(&conn, &current_user, &draft, "demo", &config, |_| {
-            Ok("daycare".to_owned())
-        })
-        .unwrap();
-        let runtime = decode_signed_runtime_bundle(
-            &bundle.signed_validation_bundles[0],
-            &config.daycare_secret,
+        let mut prepared = prepare_local_problem(
+            &conn,
+            &current_user,
+            &draft,
+            "demo",
+            Some(1),
+            &["python".to_owned()],
         )
         .unwrap();
+        let runtime = prepared.runtimes.remove(0);
 
         assert_eq!(runtime.action, "demo");
         assert_eq!(runtime.commit.unwrap().action, "demo");
@@ -2633,24 +1900,6 @@ mod tests {
                 save_problem_set(&conn, SaveMode::Create as i32, &bundle).is_err(),
                 "{predecessor}"
             );
-        }
-    }
-
-    fn test_config() -> ServerConfig {
-        ServerConfig {
-            hostname: "ta.example".to_owned(),
-            daycare_secret: "daycare-secret".to_owned(),
-            lti_secret: "lti-secret".to_owned(),
-            session_secret: "session-secret".to_owned(),
-            capacity: 1,
-            problem_types: Vec::new(),
-            tool_name: "CodeGrinder".to_owned(),
-            tool_id: "codegrinder".to_owned(),
-            tool_description: "Programming exercises".to_owned(),
-            container_engine: "docker".to_owned(),
-            sqlite3_path: std::path::PathBuf::new(),
-            sessions_expire: Vec::new(),
-            ip_filter: IpFilterConfig::default(),
         }
     }
 
@@ -2894,43 +2143,58 @@ mod tests {
         .unwrap()
     }
 
-    fn prepared_author_bundle(
+    fn prepare_test_action(
         conn: &Connection,
-        current_user: &UserRow,
-        config: &ServerConfig,
-    ) -> ProblemBundle {
-        let draft = AuthorProblemDraft {
-            problem_id: "new-problem".to_owned(),
-            problem_note: "New problem".to_owned(),
-            steps: vec![AuthorProblemStepDraft {
-                step_number: 1,
-                problem_type: "python".to_owned(),
-                note: "step".to_owned(),
-                weight: 1.0,
-                files: vec![file("answer.txt", b"solution"), file("tests.py", b"tests")],
-                starter_files: vec![file("answer.txt", b"starter")],
-            }],
-            ..AuthorProblemDraft::default()
-        };
-        prepared_author_bundle_from_draft(conn, current_user, config, draft)
+        actor: &UserRow,
+        commit: Commit,
+    ) -> AppResult<CommitResult> {
+        prepare_assignment_action(
+            conn,
+            actor,
+            RunAssignmentActionRequest {
+                assignment: commit.assignment,
+                problem_id: commit.problem_id,
+                step: commit.step,
+                action: commit.action,
+                note: commit.note,
+                files: commit.files,
+            },
+            true,
+            &["python".to_owned()],
+        )
     }
 
-    fn prepared_author_bundle_from_draft(
+    fn prepare_test_problem(
         conn: &Connection,
-        current_user: &UserRow,
-        config: &ServerConfig,
+        actor: &UserRow,
         draft: AuthorProblemDraft,
-    ) -> ProblemBundle {
-        prepare_problem(conn, current_user, &draft, "", config, |_| Ok("daycare".to_owned()))
-            .unwrap()
+    ) -> PreparedProblem {
+        prepare_local_problem(
+            conn,
+            actor,
+            &draft,
+            "grade",
+            None,
+            &["python".to_owned(), "other".to_owned()],
+        )
+        .unwrap()
     }
 
-    fn sign_passing_validations(bundle: &mut ProblemBundle, config: &ServerConfig) {
-        for signed in &mut bundle.signed_validation_bundles {
-            let mut runtime = decode_signed_runtime_bundle(signed, &config.daycare_secret).unwrap();
-            mark_runtime_passed(&mut runtime);
-            *signed = encode_signed_runtime_bundle(&runtime, &config.daycare_secret).unwrap();
-        }
+    fn save_test_problem(
+        conn: &Connection,
+        mode: SaveMode,
+        prepared: &PreparedProblem,
+    ) -> AppResult<()> {
+        let validated = prepared
+            .runtimes
+            .iter()
+            .cloned()
+            .map(|mut runtime| {
+                mark_runtime_passed(&mut runtime);
+                runtime.commit.unwrap()
+            })
+            .collect::<Vec<_>>();
+        save_local_problem(conn, mode, prepared, &validated)
     }
 
     fn mark_runtime_passed(runtime: &mut RuntimeBundle) {

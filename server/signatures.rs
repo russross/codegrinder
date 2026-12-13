@@ -4,14 +4,10 @@ use std::fmt::Write as _;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, KeyInit, Mac};
-use prost::Message;
 use sha1::Sha1;
 use sha2::Sha256;
 
 use crate::error::{AppError, AppResult};
-use crate::proto::{RuntimeBundle, SignedRuntimeBundle};
-
-const RUNTIME_BUNDLE_HMAC_CONTEXT: &[u8] = b"codegrinder:runtime-bundle:v1\0";
 
 type HmacSha256 = Hmac<Sha256>;
 type HmacSha1 = Hmac<Sha1>;
@@ -63,44 +59,6 @@ pub fn hmac_sha1_base64(secret: &str, payload: &[u8]) -> AppResult<String> {
         .map_err(|err| AppError::Internal(format!("invalid hmac key: {err}")))?;
     mac.update(payload);
     Ok(STANDARD.encode(mac.finalize().into_bytes()))
-}
-
-pub fn sign_runtime_bundle_blob(secret: &str, payload: &[u8]) -> AppResult<String> {
-    let prefixed = [RUNTIME_BUNDLE_HMAC_CONTEXT, payload].concat();
-    hmac_sha256_base64(secret, &prefixed)
-}
-
-pub fn encode_signed_runtime_bundle(
-    bundle: &RuntimeBundle,
-    secret: &str,
-) -> AppResult<SignedRuntimeBundle> {
-    let payload = bundle.encode_to_vec();
-    Ok(SignedRuntimeBundle {
-        signature: sign_runtime_bundle_blob(secret, &payload)?,
-        bundle: payload,
-    })
-}
-
-pub fn decode_signed_runtime_bundle(
-    envelope: &SignedRuntimeBundle,
-    secret: &str,
-) -> AppResult<RuntimeBundle> {
-    if envelope.bundle.is_empty() {
-        return Err(AppError::BadRequest(
-            "signed runtime bundle must include encoded bundle bytes".to_owned(),
-        ));
-    }
-    if envelope.signature.is_empty() {
-        return Err(AppError::BadRequest(
-            "signed runtime bundle must include a signature".to_owned(),
-        ));
-    }
-    let expected = sign_runtime_bundle_blob(secret, &envelope.bundle)?;
-    if expected != envelope.signature {
-        return Err(AppError::BadRequest("runtime bundle signature mismatch".to_owned()));
-    }
-    RuntimeBundle::decode(envelope.bundle.as_slice())
-        .map_err(|err| AppError::BadRequest(format!("invalid runtime bundle: {err}")))
 }
 
 #[cfg(test)]

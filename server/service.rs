@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -11,7 +10,7 @@ use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tonic::{Code, Request, Response, Status};
 
 use crate::config::ServerConfig;
-use crate::daycare::{DaycareRuntime, DaycareStream, ExecutionUpdate};
+use crate::daycare::{DaycareRuntime, ExecutionUpdate, RuntimeBundle};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::ipfilter::IpFilter;
@@ -23,16 +22,13 @@ use crate::passback::{
 };
 use crate::proto::code_grinder_service_server::CodeGrinderService;
 use crate::proto::{
-    AssignmentActionResult, AuthorProblemProgress, AuthorProblemResult, DaycareRequest,
-    GetAssignmentRequest, GetAssignmentResponse, GetProblemTypeRequest, GetProblemTypeResponse,
-    GetProblemTypesRequest, GetProblemTypesResponse, GetWorkspaceRequest, GetWorkspaceResponse,
-    HelloRequest, HelloResponse, ListAssignmentsRequest, ListAssignmentsResponse,
-    PrepareProblemRequest, PrepareProblemResponse, RunAssignmentActionRequest,
-    RunAssignmentActionResponse, RunAuthorProblemRequest, RunAuthorProblemResponse,
-    SaveGradedCommitRequest, SaveGradedCommitResponse, SaveMode, SaveProblemRequest,
-    SaveProblemResponse, SaveProblemSetRequest, SaveProblemSetResponse,
-    SaveProblemTypeFilesRequest, SaveProblemTypeFilesResponse, SaveProblemTypeRequest,
-    SaveProblemTypeResponse, SaveUngradedCommitRequest, SaveUngradedCommitResponse,
+    AssignmentActionResult, AuthorProblemProgress, AuthorProblemResult, GetAssignmentRequest,
+    GetAssignmentResponse, GetProblemTypeRequest, GetProblemTypeResponse, GetProblemTypesRequest,
+    GetProblemTypesResponse, GetWorkspaceRequest, GetWorkspaceResponse, HelloRequest,
+    HelloResponse, ListAssignmentsRequest, ListAssignmentsResponse, RunAssignmentActionRequest,
+    RunAssignmentActionResponse, RunAuthorProblemRequest, RunAuthorProblemResponse, SaveMode,
+    SaveProblemSetRequest, SaveProblemSetResponse, SaveProblemTypeFilesRequest,
+    SaveProblemTypeFilesResponse, SaveProblemTypeRequest, SaveProblemTypeResponse,
     SaveWorkspaceCommitRequest, SaveWorkspaceCommitResponse, SearchProblemCatalogRequest,
     SearchProblemCatalogResponse, Version, author_problem_progress, run_assignment_action_response,
     run_author_problem_request, run_author_problem_response,
@@ -140,21 +136,6 @@ impl CodeGrinderServer {
         request_client_ip(request).is_some_and(|ip| self.ip_filter.allows(&ip))
     }
 
-    fn select_daycare_host(&self, problem_types: &BTreeSet<String>) -> AppResult<String> {
-        // All requested types must be installed on the local execution host.
-        if !problem_types.iter().all(|name| self.config.problem_types.contains(name)) {
-            crate::logging::record(
-                "ERROR",
-                "daycare_selection_failed",
-                format_args!("problem_types={problem_types:?}"),
-            );
-            return Err(AppError::Internal(
-                "local daycare does not support the requested problem types".to_owned(),
-            ));
-        }
-        Ok(self.config.hostname.clone())
-    }
-
     fn version(&self) -> Version {
         Version {
             version: self.version.version.clone(),
@@ -166,7 +147,6 @@ impl CodeGrinderServer {
 
 #[tonic::async_trait]
 impl CodeGrinderService for CodeGrinderServer {
-    type DaycareStream = DaycareStream;
     type RunAssignmentActionStream = ReceiverStream<Result<RunAssignmentActionResponse, Status>>;
     type RunAuthorProblemStream = ReceiverStream<Result<RunAuthorProblemResponse, Status>>;
 
@@ -611,64 +591,6 @@ impl CodeGrinderService for CodeGrinderServer {
         Ok(Response::new(response))
     }
 
-    async fn prepare_problem(
-        &self,
-        request: Request<PrepareProblemRequest>,
-    ) -> Result<Response<PrepareProblemResponse>, Status> {
-        eprintln!("warning: legacy RPC PrepareProblem invoked");
-        let deadline = request_deadline(&request);
-        let current_user =
-            self.authenticated_user(&request).await.map_err(AppError::grpc_status)?;
-        Self::require_author(&current_user).map_err(AppError::grpc_status)?;
-        let req = request.into_inner();
-        let draft = req.draft.ok_or_else(|| Status::invalid_argument("draft is required"))?;
-        let config = self.config.clone();
-        let this = self.clone();
-        let bundle = self
-            .db
-            .transaction_until(false, deadline, move |conn| {
-                mutations::prepare_problem(
-                    conn,
-                    &current_user,
-                    &draft,
-                    &req.action,
-                    &config,
-                    |types| this.select_daycare_host(types),
-                )
-            })
-            .await
-            .map_err(AppError::grpc_status)?;
-        Ok(Response::new(PrepareProblemResponse { bundle: Some(bundle) }))
-    }
-
-    async fn save_problem(
-        &self,
-        request: Request<SaveProblemRequest>,
-    ) -> Result<Response<SaveProblemResponse>, Status> {
-        eprintln!("warning: legacy RPC SaveProblem invoked");
-        let deadline = request_deadline(&request);
-        let current_user =
-            self.authenticated_user(&request).await.map_err(AppError::grpc_status)?;
-        Self::require_author(&current_user).map_err(AppError::grpc_status)?;
-        let actor = format!("{} ({})", current_user.user_name, current_user.user_id);
-        let req = request.into_inner();
-        let mode = req.mode;
-        let bundle = req.bundle.ok_or_else(|| Status::invalid_argument("bundle is required"))?;
-        let config = self.config.clone();
-        let saved = self
-            .db
-            .transaction_until(true, deadline, move |conn| {
-                mutations::save_problem(conn, &current_user, req.mode, &bundle, &config)
-            })
-            .await
-            .map_err(AppError::grpc_status)?;
-        eprintln!(
-            "problem saved: actor={actor:?} mode={mode} problem={:?}",
-            saved.problem.as_ref().map(|problem| &problem.problem_id)
-        );
-        Ok(Response::new(SaveProblemResponse { bundle: Some(saved) }))
-    }
-
     async fn save_problem_set(
         &self,
         request: Request<SaveProblemSetRequest>,
@@ -715,80 +637,6 @@ impl CodeGrinderService for CodeGrinderServer {
             .await
             .map_err(AppError::grpc_status)?;
         Ok(Response::new(SaveWorkspaceCommitResponse { save_status }))
-    }
-
-    async fn save_ungraded_commit(
-        &self,
-        request: Request<SaveUngradedCommitRequest>,
-    ) -> Result<Response<SaveUngradedCommitResponse>, Status> {
-        eprintln!("warning: legacy RPC SaveUngradedCommit invoked");
-        let deadline = request_deadline(&request);
-        let ip_allowed = self.ip_allowed(&request);
-        let current_user =
-            self.authenticated_user(&request).await.map_err(AppError::grpc_status)?;
-        let actor = format!("{} ({})", current_user.user_name, current_user.user_id);
-        let req = request.into_inner();
-        let commit = req.commit.ok_or_else(|| Status::invalid_argument("commit is required"))?;
-        let config = self.config.clone();
-        let this = self.clone();
-        let result = self
-            .db
-            .transaction_until(true, deadline, move |conn| {
-                mutations::save_ungraded_commit(conn, &current_user, &commit, ip_allowed, |types| {
-                    this.select_daycare_host(types)
-                })
-            })
-            .await
-            .map_err(|err| err.grpc_status_for("SaveUngradedCommit", Some(&actor)))?;
-        let signed =
-            crate::signatures::encode_signed_runtime_bundle(&result.bundle, &config.daycare_secret)
-                .map_err(AppError::grpc_status)?;
-        Ok(Response::new(SaveUngradedCommitResponse {
-            bundle: Some(signed),
-            save_status: result.save_status,
-        }))
-    }
-
-    async fn save_graded_commit(
-        &self,
-        request: Request<SaveGradedCommitRequest>,
-    ) -> Result<Response<SaveGradedCommitResponse>, Status> {
-        eprintln!("warning: legacy RPC SaveGradedCommit invoked");
-        let deadline = request_deadline(&request);
-        let ip_allowed = self.ip_allowed(&request);
-        let current_user =
-            self.authenticated_user(&request).await.map_err(AppError::grpc_status)?;
-        let actor = format!("{} ({})", current_user.user_name, current_user.user_id);
-        let signed = request
-            .into_inner()
-            .bundle
-            .ok_or_else(|| Status::invalid_argument("bundle is required"))?;
-        let config = self.config.clone();
-        let result = self
-            .db
-            .transaction_until(true, deadline, move |conn| {
-                mutations::save_graded_commit(conn, &current_user, &signed, &config, ip_allowed)
-            })
-            .await
-            .map_err(|err| err.grpc_status_for("SaveGradedCommit", Some(&actor)))?;
-        if result.save_status == crate::proto::CommitSaveStatus::Saved as i32
-            && let Some((target, html)) =
-                passback_work(&self.db, &result.bundle, result.locked, deadline)
-                    .await
-                    .map_err(AppError::grpc_status)?
-        {
-            spawn_grade_passback(self.db.clone(), self.config.clone(), target, html);
-        }
-        Ok(Response::new(SaveGradedCommitResponse { save_status: result.save_status }))
-    }
-
-    async fn daycare(
-        &self,
-        request: Request<DaycareRequest>,
-    ) -> Result<Response<Self::DaycareStream>, Status> {
-        eprintln!("warning: legacy RPC Daycare invoked");
-        let deadline = request_deadline(&request);
-        self.daycare.run(request.into_inner(), deadline).await
     }
 }
 
@@ -909,7 +757,7 @@ fn hello_response(user: UserRow, version: Version, session_key: String) -> Hello
 
 async fn passback_work(
     db: &Db,
-    bundle: &crate::proto::RuntimeBundle,
+    bundle: &RuntimeBundle,
     locked: bool,
     deadline: Option<Instant>,
 ) -> AppResult<Option<(GradePassbackTarget, String)>> {
@@ -1005,11 +853,10 @@ mod tests {
     use crate::db::open_test_connection;
     use crate::proto::{
         AssignmentKey, AuthorFile, AuthorProblemDraft, AuthorProblemStepDraft, Commit,
-        GetProblemTypesRequest, GradingCommit, ListAssignmentsRequest, ProblemTypeAction,
-        RuntimeBundle, SaveProblemTypeRequest, SearchProblemCatalogRequest,
+        GetProblemTypesRequest, ListAssignmentsRequest, ProblemTypeAction, SaveProblemTypeRequest,
+        SearchProblemCatalogRequest,
     };
     use crate::sessions::create_session;
-    use crate::signatures::decode_signed_runtime_bundle;
     use crate::timeutil::db_time;
 
     // The real runtime drives this engine through creation, staging, streaming,
@@ -1033,7 +880,6 @@ mod tests {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let config = Arc::make_mut(&mut service.config);
         config.container_engine = script.display().to_string();
-        config.daycare_secret.clear();
         service.daycare = DaycareRuntime::new(service.config.clone()).unwrap();
         (service, sessions)
     }
@@ -1228,7 +1074,7 @@ mod tests {
 
     #[tokio::test]
     async fn combined_action_rejects_invalid_input_atomically() {
-        let (service, sessions) = execution_service("exit 0").await;
+        let (mut service, sessions) = execution_service("exit 0").await;
         for mut request in [assignment_action("missing"), assignment_action("grade")] {
             if request.action == "grade" {
                 request.files.insert("../escape".to_owned(), Vec::new());
@@ -1249,6 +1095,14 @@ mod tests {
         assert!(
             service.run_assignment_action(auth_request(request, &sessions.student)).await.is_err()
         );
+        assert_eq!(commit_count(&service.db).await, 0);
+
+        Arc::make_mut(&mut service.config).problem_types = vec!["other".to_owned()];
+        let error = service
+            .run_assignment_action(auth_request(assignment_action("grade"), &sessions.student))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
         assert_eq!(commit_count(&service.db).await, 0);
     }
 
@@ -1322,7 +1176,7 @@ mod tests {
     }
 
     fn author_request(steps: usize) -> RunAuthorProblemRequest {
-        let mut draft = prepare_request().draft.unwrap();
+        let mut draft = author_draft();
         draft.steps = (1..=steps)
             .map(|number| {
                 let mut step = draft.steps[0].clone();
@@ -1676,98 +1530,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admin_counts_as_author_but_student_cannot_prepare_problem() {
-        let service = test_service().await;
-        let sessions = seed_service_users(&service.db, true, false).await;
-        service
-            .save_problem_type(auth_request(
-                SaveProblemTypeRequest {
-                    problem_type: "python".to_owned(),
-                    container: "python:latest".to_owned(),
-                    actions: BTreeMap::from([("grade".to_owned(), action())]),
-                },
-                &sessions.admin,
-            ))
-            .await
-            .unwrap();
-
-        let err = service
-            .prepare_problem(auth_request(prepare_request(), &sessions.student))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), Code::PermissionDenied);
-
-        let bundle = service
-            .prepare_problem(auth_request(prepare_request(), &sessions.admin))
-            .await
-            .unwrap()
-            .into_inner()
-            .bundle
-            .unwrap();
-        assert_eq!(bundle.hostname, service.config.hostname);
-        let runtime = decode_signed_runtime_bundle(
-            &bundle.signed_validation_bundles[0],
-            &service.config.daycare_secret,
-        )
-        .unwrap();
-        assert_eq!(runtime.hostname, service.config.hostname);
-    }
-
-    #[tokio::test]
-    async fn ungraded_submission_uses_local_host_and_rolls_back_unsupported_types() {
-        let mut service = test_service().await;
-        let sessions = seed_service_users(&service.db, false, false).await;
-        seed_service_assignments(&service.db).await;
-        let submission = SaveUngradedCommitRequest {
-            commit: Some(GradingCommit {
-                user_id: "student".to_owned(),
-                commit: Some(Commit {
-                    assignment: Some(AssignmentKey {
-                        user_id: "student".to_owned(),
-                        course_id: "c1".to_owned(),
-                        problem_set_id: "ps1".to_owned(),
-                    }),
-                    problem_id: "p1".to_owned(),
-                    step: 1,
-                    action: "grade".to_owned(),
-                    files: BTreeMap::from([("answer.txt".to_owned(), b"submitted".to_vec())]),
-                    ..Commit::default()
-                }),
-                ..GradingCommit::default()
-            }),
-        };
-
-        // An unsupported local type fails after the provisional save and rolls it back.
-        Arc::make_mut(&mut service.config).problem_types = vec!["other-type".to_owned()];
+    async fn admin_can_author_but_student_cannot() {
+        let (service, sessions) = execution_service("exit 0").await;
         let error = service
-            .save_ungraded_commit(auth_request(submission.clone(), &sessions.student))
+            .run_author_problem(auth_request(author_request(1), &sessions.student))
             .await
-            .unwrap_err();
-        assert!(error.message().contains("does not support"));
-        let count = service
-            .db
-            .transaction(false, |conn| {
-                Ok(conn.query_row("SELECT COUNT(*) FROM commits", [], |row| row.get::<_, i64>(0))?)
-            })
-            .await
+            .err()
             .unwrap();
-        assert_eq!(count, 0);
-
-        // Supported submissions still return the envelope consumed by the legacy daycare RPC.
-        Arc::make_mut(&mut service.config).problem_types = vec!["python".to_owned()];
-        let response = service
-            .save_ungraded_commit(auth_request(submission, &sessions.student))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(response.save_status, crate::proto::CommitSaveStatus::Saved as i32);
-        let runtime =
-            decode_signed_runtime_bundle(&response.bundle.unwrap(), &service.config.daycare_secret)
-                .unwrap();
-        assert_eq!(runtime.hostname, service.config.hostname);
-        assert_eq!(runtime.files["answer.txt"], b"submitted");
-        assert_eq!(runtime.action, "grade");
-        assert!(runtime.commit.unwrap().report_card.is_none());
+        assert_eq!(error.code(), Code::PermissionDenied);
+        assert!(
+            service
+                .run_author_problem(auth_request(author_request(1), &sessions.admin))
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1916,7 +1692,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap().keep();
         let config = Arc::new(ServerConfig {
             hostname: "ta.example".to_owned(),
-            daycare_secret: "daycare-secret".to_owned(),
             lti_secret: "lti-secret".to_owned(),
             session_secret: "session-secret".to_owned(),
             capacity: 1,
@@ -2118,28 +1893,25 @@ mod tests {
         request
     }
 
-    fn prepare_request() -> PrepareProblemRequest {
-        PrepareProblemRequest {
-            draft: Some(AuthorProblemDraft {
-                problem_id: "new-problem".to_owned(),
-                problem_note: "New problem".to_owned(),
-                steps: vec![AuthorProblemStepDraft {
-                    step_number: 1,
-                    problem_type: "python".to_owned(),
-                    note: "step".to_owned(),
-                    weight: 1.0,
-                    files: vec![AuthorFile {
-                        path: "answer.txt".to_owned(),
-                        content: b"solution".to_vec(),
-                    }],
-                    starter_files: vec![AuthorFile {
-                        path: "answer.txt".to_owned(),
-                        content: b"starter".to_vec(),
-                    }],
+    fn author_draft() -> AuthorProblemDraft {
+        AuthorProblemDraft {
+            problem_id: "new-problem".to_owned(),
+            problem_note: "New problem".to_owned(),
+            steps: vec![AuthorProblemStepDraft {
+                step_number: 1,
+                problem_type: "python".to_owned(),
+                note: "step".to_owned(),
+                weight: 1.0,
+                files: vec![AuthorFile {
+                    path: "answer.txt".to_owned(),
+                    content: b"solution".to_vec(),
                 }],
-                ..AuthorProblemDraft::default()
-            }),
-            action: String::new(),
+                starter_files: vec![AuthorFile {
+                    path: "answer.txt".to_owned(),
+                    content: b"starter".to_vec(),
+                }],
+            }],
+            ..AuthorProblemDraft::default()
         }
     }
 

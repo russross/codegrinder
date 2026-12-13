@@ -71,7 +71,7 @@ Sync
 ----
 
 1. `grind sync` takes no arguments, downloads missing sets, visits every problem in matching sets and only for changed student bytes calls `SaveWorkspaceCommit` with empty action and note `grind sync`.
-2. Receive the save status; do not route sync through runtime preparation. The TA saves owner files and metadata without accepting grading fields or creating a signed bundle.
+2. Receive the save status; do not route sync through runtime preparation. The TA saves owner files and metadata and ignores supplied grading fields.
 3. Even without a save, restore missing student files from the gathered fallback and remove files outside the official system/student path set. Prune empty directories while preserving `.git` directories and their contents.
 4. Print one directory-prefixed line per new set or changed problem. Use `downloaded new problem set` or join applicable fields with semicolons in order of save, system file updates, student file restorations and cleanup. Unchanged problems produce no output.
 
@@ -151,7 +151,7 @@ Admin `problemtype list` and `show --problem-type TYPE` display canonical metada
 
 `problemtype files [--type TYPE]` compares every server canonical path and reports unchanged, changed, or missing; extra local files are not status entries. Without `--type`, resolve the active author step. `--set` replaces the server file set with the complete regular-file tree under the target, skipping `.git` and following symlinked files as bytes stored under their symlink paths. Server normalization rejects duplicate canonical paths.
 
-Installation-specific problem-type sources live under ignored `problemtypes/`, with deployment scripts handling canonical metadata/files and container builds. Running the CLI is not a substitute for installing the images on daycares.
+Installation-specific problem-type sources live under ignored `problemtypes/`, with deployment scripts handling canonical metadata/files and container builds. Running the CLI is not a substitute for installing the images on the server.
 
 
 Failure boundaries and audit dependencies
@@ -161,7 +161,7 @@ Expected argument, configuration, path, authorization, and transport errors prod
 
 Audit session/version gating, role-only help filtering, atomic download publication, stale metadata, missing files, cleanup preserving `.git`, reset basename matches, continuation advancement, passing non-owner inspection, interrupted daycare streams, and validation-before-author-save. Trace these through [client.rs](client.rs), [assignment.rs](assignment.rs), [student.rs](student.rs), [author.rs](author.rs), [admin.rs](admin.rs), and [daycare.rs](daycare.rs).
 
-Build with `make -C grind`; check formatting/Clippy with `make -C grind check`, then use `make -C grind test TEST_ARGS=...` for affected behavior. The shared Rust workspace supplies dependency versions, protobuf generation, lockfile, and release cache. Runtime dependencies include the TA, selected daycare, TLS trust, writable configured directories, and author-step Makefiles for creation. `mostlyclean` preserves native executables and deployed assets; no cleanup target removes configuration or user work.
+Build with `make -C grind`; check formatting/Clippy with `make -C grind check`, then use `make -C grind test TEST_ARGS=...` for affected behavior. The shared Rust workspace supplies dependency versions, protobuf generation, lockfile, and release cache. Runtime dependencies include the CodeGrinder server, TLS trust, writable configured directories, and author-step Makefiles for creation. `mostlyclean` preserves native executables and deployed assets; no cleanup target removes configuration or user work.
 
 
 Download publication

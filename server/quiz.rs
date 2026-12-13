@@ -558,6 +558,8 @@ fn validate_launch_signature(
 mod tests {
     use super::*;
     use crate::config::{IpFilterConfig, ServerConfig};
+    use crate::mutations::prepare_assignment_action;
+    use crate::proto::RunAssignmentActionRequest;
     use crate::sessions::load_session_user_id;
     use crate::store;
     use std::path::PathBuf;
@@ -565,7 +567,6 @@ mod tests {
     fn config() -> ServerConfig {
         ServerConfig {
             hostname: "ta.example".into(),
-            daycare_secret: "daycare".into(),
             lti_secret: "lti".into(),
             session_secret: "server-only".into(),
             capacity: 1,
@@ -649,15 +650,15 @@ mod tests {
             crate::mutations::save_workspace_commit(&conn, &actor, &commit, true),
             Err(AppError::Forbidden(_))
         ));
-        let grading = crate::proto::GradingCommit {
-            user_id: "student".into(),
-            commit: Some(commit),
+        let request = RunAssignmentActionRequest {
+            assignment: commit.assignment,
+            problem_id: commit.problem_id,
+            step: commit.step,
+            action: "grade".into(),
             ..Default::default()
         };
         assert!(matches!(
-            crate::mutations::save_ungraded_commit(&conn, &actor, &grading, true, |_| Ok(
-                "ta.example".into()
-            )),
+            prepare_assignment_action(&conn, &actor, request, true, &["python".into()]),
             Err(AppError::Forbidden(_))
         ));
     }
@@ -843,7 +844,6 @@ mod http_tests {
         conn.execute("INSERT INTO problem_sets(problem_set_id,problem_set_note,problem_set_tags,problem_set_created_at,problem_set_updated_at) VALUES ('set','Quiz','[]','2026-01-01','2026-01-01')",[]).unwrap();
         let config = ServerConfig {
             hostname: "ta.example".into(),
-            daycare_secret: "daycare".into(),
             lti_secret: "lti".into(),
             session_secret: "server-only".into(),
             capacity: 1,

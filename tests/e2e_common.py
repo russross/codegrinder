@@ -72,10 +72,10 @@ def load_live_config() -> LiveConfig:
             f"cannot read deployed configuration {SERVER_CONFIG_PATH}: {error}"
         ) from error
 
-    host = raw.get("taHostname") or raw.get("hostname")
+    host = raw.get("hostname")
     if not isinstance(host, str) or not host.strip():
         raise RuntimeError(
-            f"{SERVER_CONFIG_PATH} does not define taHostname or hostname"
+            f"{SERVER_CONFIG_PATH} does not define hostname"
         )
     endpoint = host.strip().rstrip("/")
     if not endpoint.startswith(("http://", "https://")):

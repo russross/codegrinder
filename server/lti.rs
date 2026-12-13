@@ -877,7 +877,6 @@ mod tests {
     fn test_config() -> ServerConfig {
         ServerConfig {
             hostname: "ta.example".to_owned(),
-            daycare_secret: "daycare-secret".to_owned(),
             lti_secret: "lti-secret".to_owned(),
             session_secret: "session-secret".to_owned(),
             capacity: 1,

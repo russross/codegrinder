@@ -11,11 +11,10 @@ Core architecture metaphors:
 
 - The main server is the TA: a university course teaching assistant responsible for bookkeeping, grade management, problem sets, assignments, LMS integration, and mediation between students, instructors, and authors. The TA should be a lightweight administrative functionary, not the place for long-running work or broad execution policy. Database transactions must be short-lived and must not block on external network connections.
 - Student code is treated like an unruly toddler: usually not malicious, but often reckless and unsafe by default. The system supervising it is a nanny, focused on resource limits, damage prevention, and containment.
-- A daycare manages nannies and student-code execution. Daycares are stateless, disposable islands for sandboxing, isolation, cleanup, and crowd control. They should have few policy opinions and should not need detailed knowledge of assignments beyond the signed runtime bundle they are asked to run.
+- A daycare manages nannies and student-code execution. Daycares are stateless, disposable islands for sandboxing, isolation, cleanup, and crowd control. They should have few policy opinions and should not need detailed knowledge of assignments beyond the runtime values they receive from the coordinator.
 - The server runs the TA and one local daycare in a single process. There is no daycare registration or remote host selection.
 - TA bookkeeping and daycare execution remain logically independent: long-running daycare requests must not interfere with quick TA transactions.
-- `RunAssignmentAction` and `RunAuthorProblem` coordinate execution on the server using in-process runtime values. Database transactions end before execution and resume only for final persistence/passback bookkeeping. Legacy clients still shuttle signed bundles through the existing RPCs.
-- CORS for browser clients belongs at the daycare boundary, not the TA boundary.
+- `RunAssignmentAction` and `RunAuthorProblem` coordinate execution on the server using in-process runtime values. Database transactions end before execution and resume only for final persistence/passback bookkeeping.
 - TA and daycare deployments are easy to update together, so protocol migration between them is not a major concern. Student clients are harder to update and run in the wild, so version requirements matter and clients must not be trusted.
 
 Daycare container concurrency policy:
@@ -38,8 +37,8 @@ For Rust server startup and checks:
 - The Rust server is not public-facing. Caddy is the public TLS front end and reverse-proxies to the Rust server over cleartext HTTP/h2c.
 - The Rust server binds to `localhost:1400` by default. System startup should rely on that default unless an explicit local override is required.
 - The Rust server does not load TLS certificates or manage public HTTPS. Public hostnames and certificates belong to Caddy.
-- The server always enables TA bookkeeping and local daycare execution; there are no role flags or `taHostname` configuration field.
-- The server serves LTI, version routes, TA gRPC methods, server-coordinated execution RPCs, and the legacy `Daycare` runtime path. Caddy serves static files.
+- The server always enables TA bookkeeping and local daycare execution.
+- The server serves LTI, version routes, TA gRPC methods and server-coordinated execution RPCs. Caddy serves static files.
 - The secondary test/dev combined TA+daycare instance is reached through Caddy at `https://dev.russross.com`.
 - The end-to-end test script uses the deployed server, client, and production problem types selected by its live configuration. `make end2end` builds no binaries and starts or stops no services.
 - Build the Rust server with `make -C server`; use `make -C server check` for formatting and Clippy, and `make -C server test` for those checks followed by server tests. Pass `TEST_ARGS=...` to select specific Cargo tests.
@@ -78,7 +77,7 @@ For protocol changes:
 
 - Protocol changes must be explicitly approved
 - When we DO make changes:
-    * Preserve existing RPCs, message fields, and wire behavior while legacy clients migrate to server-coordinated execution. New execution RPCs do not exchange signed bundles.
+    * Preserve RPCs, message fields, and wire behavior for supported clients except where an explicitly approved protocol change requires otherwise.
     * Always clean up/remove fields that are not actually used
     * Favor flattening message data types where appropriate
     * Client does not know/care about database layout—protocol should minimize leaking relational database structure
@@ -193,7 +192,7 @@ Automatic Git history
 
 - `grind sync` has no arguments.
 - `grind` must validate each assignment against `.grind`, warn and skip mismatches, and for each problem fetch `GetWorkspace` with `WORKSPACE_FILE_STATE_CURRENT`, refresh system-owned files, and submit only student-owned files.
-- `grind sync` must call `SaveWorkspaceCommit` only when local student bytes differ from CURRENT, not `SaveUngradedCommit`; sync is persistence only and must not receive or create a signed daycare runtime bundle.
+- `grind sync` must call `SaveWorkspaceCommit` only when local student bytes differ from CURRENT. Sync persists files only.
 - The submitted `Commit` must have empty `action` and note `grind sync`.
 - `SaveWorkspaceCommit` must reject non-empty `action`.
 - `SaveWorkspaceCommit` must ignore transcript, report-card, and score fields. It saves files, note, and timestamps only.
@@ -210,7 +209,7 @@ Automatic Git history
 
 # Commit Step Sequencing
 
-- `SaveWorkspaceCommit`, `SaveUngradedCommit`, and `SaveGradedCommit` must enforce problem-set-scoped step sequencing for owner saves.
+- `SaveWorkspaceCommit` and both persistence stages of `RunAssignmentAction` must enforce problem-set-scoped step sequencing for owner saves.
 - Owner commits for a later step require every earlier step in the same problem-set scope to have a passing saved commit.
 - Owner commits for an earlier step must be rejected once any later in-scope step has saved work.
 - Sliced problem sets sequence only inside their own `first_step`/`last_step` scope; continuation prerequisites are enforced by assignment download/workspace availability.
@@ -218,32 +217,27 @@ Automatic Git history
 
 # `grind grade`
 
-- Current `grind` uses `RunAssignmentAction` with action `grade`, note `grind grade`, assignment/problem/step identity, and student files. The server saves/hydrates, streams execution events, saves the grade, and schedules eligible LMS passback. Completion carries the grade, save status, and authoritative LMS lock decision. The signed sequence below remains supported for legacy clients.
+- Current `grind` uses `RunAssignmentAction` with action `grade`, note `grind grade`, assignment/problem/step identity, and student files. The server saves/hydrates, streams execution events, saves the grade, and schedules eligible LMS passback. Completion carries the grade, save status, and authoritative LMS lock decision.
 
 - `grind grade` has no arguments.
 - `grind` must resolve the current problem from `.grind`, fetch `GetWorkspace` with `WORKSPACE_FILE_STATE_CURRENT`, refresh system-owned files, and submit only student-owned files.
-- Client flow is exactly: build `GradingCommit` with action `grade` and note `grind grade`; call `SaveUngradedCommit`; send returned signed runtime bundle to `Daycare`; call `SaveGradedCommit` with the signed daycare result.
-- `SaveUngradedCommit` is a pre-daycare save/sign step. It may persist student files when allowed, but it must not persist transcript/report-card/score and must not run LMS grade passback.
-- `SaveGradedCommit` is the only grade endpoint that may persist report-card/score or run LMS grade passback.
 - Daycare may run after `lock_at`, and both ungraded and graded owner commits must still be persisted after `lock_at`.
-- LMS grade passback must run only when `SaveGradedCommit` persists a saved owner commit and the assignment is not locked.
+- LMS grade passback requires a saved owner grade from `RunAssignmentAction` and an unlocked assignment.
 - Commit save policy belongs in SQLite views. Server code maps the view result to protocol status and does not duplicate ownership policy.
 - Submitted commit paths must be normalized server-side and must be student-owned paths from the problem-step solution whitelist.
-- Passing grade means signed daycare commit has `report_card.passed` and `score == 1.0`; `grind` then advances local `.grind` to the next step or reports completion.
+- Passing grade means the returned grade result has `report_card.passed` and `score == 1.0`; `grind` then advances local `.grind` to the next step or reports completion.
 - If grade was locked, the final `grind` line must say the grade was not posted to the LMS because the assignment is locked.
 
 # `grind action`
 
-- Current `grind` uses `RunAssignmentAction` for non-grade actions. The server saves/hydrates and streams execution events followed by an explicit completion result; it does not persist action grading output or post to the LMS. The signed sequence below remains supported for legacy clients.
+- Current `grind` uses `RunAssignmentAction` for non-grade actions. The server saves/hydrates and streams execution events followed by an explicit completion result; it does not persist action grading output or post to the LMS.
 
 - `grind action [action]` runs a non-grade daycare action for the current problem step and displays streamed output. There is no TTY input or interactive terminal session.
 - `grind action grade` must fail and tell the user to use `grind grade`; grade is not an action alias.
 - With no action, or with an action not present in the current workspace action map, `grind` lists available non-grade actions and fails.
 - `grind` must resolve the current problem, fetch `GetWorkspace` with `WORKSPACE_FILE_STATE_CURRENT`, refresh system-owned files, and submit only student-owned files.
-- Client flow is: build `GradingCommit` with the requested action and note `grind action {action}`; call `SaveUngradedCommit`; send the returned signed runtime bundle to `Daycare` and display output events as they arrive.
-- `SaveUngradedCommit` may save current student files before action execution when policy allows, but action output is not finalized through `SaveGradedCommit`.
 - If the assignment is locked, `grind action` still persists pre-action student files when policy allows and still runs daycare so students can inspect behavior.
-- The server must reject unknown, unavailable, or mismatched runtime actions through signed runtime bundle validation; the client-side action check is presentation and early feedback only.
+- The server must reject unknown, unavailable, runtime actions before starting execution; the client-side action check is presentation and early feedback only.
 
 # `grind reset`
 
@@ -265,7 +259,7 @@ Automatic Git history
 
 # Authoring Semantics
 
-- Current `grind create` sends the draft and explicit create/update intent to `RunAuthorProblem`. The server prepares a trusted snapshot, validates every step through local execution without a database transaction, then saves the complete problem atomically. Failed validation saves nothing. `grind create --action ACTION` selects one step and streams output without persistence. The existing signed prepare/validate/save RPCs remain available for legacy clients; the new path performs no envelope serialization, signing, verification, or timestamp-drift checks.
+- Current `grind create` sends the draft and explicit create/update intent to `RunAuthorProblem`. The server prepares a trusted snapshot, validates every step through local execution without a database transaction, then saves the complete problem atomically. Failed validation saves nothing. `grind create --action ACTION` selects one step and streams output without persistence.
 
 - Authoring requests are shaped around uploaded author source material, not around stored database rows or daycare package internals.
 - Problem sets are the LMS-visible work unit. A problem set may either bundle one or more complete problems, or represent a step slice of exactly one problem.
@@ -305,17 +299,10 @@ Automatic Git history
 - The server infers solution files from the effective authored file set using that cumulative student-owned file set.
 - The server validates continuity between steps: every cumulative student-owned file must have a solution file in each step.
 - The server strips problem type files from persisted problem step files.
-- Daycare-facing blobs for author validation use the same grading-commit shape as the student grading flow.
 - End-to-end `grind create` problem flow:
-  - `grind` builds an `AuthorProblemDraft` from `problem.cfg`, authored files, and `_starter/`.
-  - `grind` sends `PrepareProblem`; the server validates author material, overlays problem type files, applies `.gitignore`, infers solution files, builds one signed validation runtime bundle per step, and persists nothing.
-  - `grind` runs every signed validation bundle through daycare before `SaveProblem`.
-  - `grind` sends `SaveProblem` only after every validation returns a signed runtime bundle with a passing `grade` report card and score `1.0`.
-  - The server must verify those signed validation bundles during `SaveProblem`; client-side validation is never trusted as the persistence authority.
-  - `SaveProblem` must reject missing, extra, unsigned, failed, mismatched, or tampered validation bundles before writing any problem rows.
-  - Persisted solution files must come from the server-verified validation result, and must match the solution files originally prepared for that step.
-  - Persisted regular files must match the runtime files that were validated; persisted starter files must match the starter files carried in the signed validation bundle.
-  - `SaveProblem` requires exactly one problem step, one solution commit, and one signed validation bundle per step.
+  - `grind` sends an `AuthorProblemDraft` built from `problem.cfg`, authored files, and `_starter/` to `RunAuthorProblem`.
+  - The server prepares each step and runs its canonical grade action locally. Every step must pass with score 1.0 before saving.
+  - In one transaction the server writes the prepared regular and starter files and the validated solution files.
   - A `SAVE_MODE_CREATE` problem save also creates a same-id problem set containing exactly that problem with weight 1 and no step slicing.
   - `grind create --action ACTION` is validation-only with live output; it must not persist problem data.
 - `grind create PSET.cfg` saves only the problem set membership/weights; it does not prepare or validate problem source material.
@@ -323,7 +310,7 @@ Automatic Git history
 - Author save requests must carry explicit intent:
   - create request => error if problem/problem set already exists
   - update request => error if problem/problem set does not exist
-- Once a problem is assigned, `SaveProblem` may update metadata, weights, and authored file sets, but must preserve existing steps' problem types. An assigned whole-problem set prevents step-count changes; assigned slices permit changes outside their bounds. Removing steps must also preserve the bounds of unassigned slices.
+- Once a problem is assigned, `RunAuthorProblem` may update metadata, weights, and authored file sets, but must preserve existing steps' problem types. An assigned whole-problem set prevents step-count changes; assigned slices permit changes outside their bounds. Removing steps must also preserve the bounds of unassigned slices.
 - Once a problem set is assigned, `SaveProblemSet` may update metadata and problem weights, but must reject changes to problem membership, first/last step slice bounds, or continuation shape.
 - Do not add separate preflight existence checks purely to distinguish create from update. Catch that error at save time.
 
@@ -336,9 +323,8 @@ Automatic Git history
 - `grind create PSET.cfg` saves only problem set metadata and membership/weights. It must reject `--action` because problem-set saves do not have daycare actions.
 - Problem-set create/update calls `SaveProblemSet` with explicit `SAVE_MODE_CREATE` or `SAVE_MODE_UPDATE`; the server enforces existence semantics at save time.
 - Problem-set update must preserve membership and slice bounds when the problem set is already assigned; metadata and weights may still change.
-- Problem create/update uses the end-to-end authoring flow described above: for each step refresh canonical type files, run `make clean`, gather author material with client-side pre-filtering for `.git`, `.gitignore`, and canonical type files, call `PrepareProblem`, run every signed validation bundle through daycare, require passing validation, attach the signed validation results, then call `SaveProblem`. Create mode also creates the default same-id single-problem problem set.
+- Problem create/update refreshes canonical type files, runs `make clean`, collects author material with local ignore filtering, and submits the draft to `RunAuthorProblem`.
 - Problem update must preserve existing per-step problem types when the problem is assigned; step-count changes must preserve assigned whole-problem scopes and all slice bounds. Metadata, weights, and authored file sets may still change.
-- The client must not trust its own validation as persistence authority; `SaveProblem` verifies signed validation bundles before writing any problem rows.
 
 # `grind student`
 

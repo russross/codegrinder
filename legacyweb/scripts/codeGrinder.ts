@@ -129,7 +129,9 @@ class CodeGrinder {
     this.session = sessionKey === ""
       ? { kind: "anonymous" }
       : { kind: "stored", sessionKey };
-    this.client = this.#createClient(baseUrl, "same-origin");
+    this.client = new CodeGrinderServiceClient(
+      new GrpcWebFetchTransport({ baseUrl, timeout: 10_000, fetchInit: { credentials: "same-origin" } }),
+    );
   }
 
   get authenticated(): boolean {
@@ -138,12 +140,6 @@ class CodeGrinder {
 
   get sessionKey(): string {
     return this.session.kind === "anonymous" ? "" : this.session.sessionKey;
-  }
-
-  #createClient(baseUrl: string, credentials: RequestCredentials): CodeGrinderServiceClient {
-    return new CodeGrinderServiceClient(
-      new GrpcWebFetchTransport({ baseUrl, timeout: 10_000, fetchInit: { credentials } }),
-    );
   }
 
   #authOptions(): RpcOptions {

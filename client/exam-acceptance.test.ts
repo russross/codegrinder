@@ -420,8 +420,8 @@ export async function runExamAcceptance(): Promise<string[]> {
         await until(() => editor().state.doc.toString() === "step two" && !button("action-grade-button").disabled,
             "Passing grade did not replace the step workspace");
         check(!window.problemSet[0].workspace.listFiles().includes("extra"), "Step advance restored an old namespace snapshot");
-        check(!calls.some(method => ["SaveUngradedCommit", "Daycare", "SaveGradedCommit", "ListAssignments"].includes(method)),
-            "Exam used a legacy execution RPC or client-side lock lookup");
+        check(!calls.includes("ListAssignments"),
+            "Exam used a client-side lock lookup");
         check(latest.started && button("instructions-tab-button").classList.contains("active") && machine === latest
             && guestOutput.startsWith(bootsBeforeGrade),
             "Same-type step advancement must preserve the running VM and select instructions");
