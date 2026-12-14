@@ -4,8 +4,13 @@ use crate::proto::codegrinder::{
     AssignmentDownloadStatus, AssignmentKey, AssignmentListItem, AssignmentProblemProgress,
     GetAssignmentResponse, ProblemCatalogSet,
 };
+use chrono::DateTime;
+use chrono_tz::Tz;
+use libc::{localtime_r, strftime, tm};
 use std::collections::BTreeMap;
+use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
+use std::{env, fs};
 
 pub fn course_directory(label: &str) -> String {
     let bytes = label.as_bytes();
@@ -75,6 +80,7 @@ fn last_activity(item: &AssignmentListItem) -> Option<(i64, i32)> {
 pub fn print_student_assignment_items(rows: &[StudentAssignment<'_>]) {
     let id_width =
         rows.iter().map(|(key, _)| key.problem_set_id.chars().count()).max().unwrap_or(0);
+    let timezone = local_time_zone();
     let mut previous = None;
     for &(key, item) in rows {
         let group = (&key.user_id, &key.course_id);
@@ -86,8 +92,10 @@ pub fn print_student_assignment_items(rows: &[StudentAssignment<'_>]) {
             previous = Some(group);
         }
         let percent = completion_percent(item.assignment_score);
-        let date = item.last_activity_at.as_ref().map(|ts| format_utc_timestamp(ts.seconds));
-        let when = date.as_deref().unwrap_or("No saved work");
+        let when = item.last_activity_at.as_ref().map_or_else(
+            || "No saved work".to_owned(),
+            |ts| format_local_timestamp(ts.seconds, timezone),
+        );
         println!("{percent:>3}%  {:<id_width$}  {when}", key.problem_set_id);
     }
 }
@@ -267,43 +275,54 @@ fn assignment_sort_key(item: &AssignmentListItem) -> (&str, i64, i64, &str, &str
     )
 }
 
-fn format_utc_timestamp(seconds: i64) -> String {
-    const MONTHS: [&str; 12] =
-        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let days = seconds.div_euclid(86_400);
-    let seconds_of_day = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    let hour = seconds_of_day / 3_600;
-    let minute = (seconds_of_day % 3_600) / 60;
-    format!(
-        "{day:02} {} {:02} {hour:02}:{minute:02} UTC",
-        MONTHS[(month - 1) as usize],
-        year.rem_euclid(100)
-    )
+fn local_time_zone() -> Option<Tz> {
+    let source = env::var_os("TZ")
+        .or_else(|| fs::read_link("/etc/localtime").ok().map(PathBuf::into_os_string))?;
+    let name = source.to_str()?;
+    let name = name.strip_prefix(':').unwrap_or(name);
+    let name = name.rsplit_once("/zoneinfo/").map_or(name, |(_, zone)| zone);
+    name.parse().ok()
 }
 
-fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
-    let days = days_since_epoch + 719_468;
-    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
-    let day_of_era = days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    year += if month <= 2 { 1 } else { 0 };
-    (year, month, day)
+fn format_local_timestamp(seconds: i64, timezone: Option<Tz>) -> String {
+    if let Some(timezone) = timezone {
+        let Some(instant) = DateTime::from_timestamp_secs(seconds) else {
+            return "Invalid timestamp".to_owned();
+        };
+        return instant.with_timezone(&timezone).format("%d %b %y %H:%M %Z").to_string();
+    }
+
+    // The system also accepts localtime files and POSIX TZ strings without IANA names.
+    let mut local = MaybeUninit::<tm>::uninit();
+    // A non-null result means localtime_r initialized the caller's tm.
+    if unsafe { localtime_r(&seconds, local.as_mut_ptr()) }.is_null() {
+        return "Invalid timestamp".to_owned();
+    }
+    let mut buffer = [0; 64];
+    // Pass the initialized tm and the full size of the writable buffer.
+    let len = unsafe {
+        strftime(
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            c"%d %b %y %H:%M %Z".as_ptr(),
+            local.as_ptr(),
+        )
+    };
+    if len == 0 {
+        return "Invalid timestamp".to_owned();
+    }
+    String::from_utf8_lossy(&buffer[..len]).into_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        course_directory, print_assignment_list, problem_step_label,
+        course_directory, format_local_timestamp, print_assignment_list, problem_step_label,
         sorted_student_assignment_items,
     };
     use crate::proto::codegrinder::{AssignmentKey, AssignmentListItem, AssignmentProblemProgress};
+    use chrono::DateTime;
+    use chrono_tz::America::Denver;
     use prost_types::Timestamp;
     use std::path::Path;
 
@@ -312,6 +331,17 @@ mod tests {
         assert_eq!(course_directory("CS-2810 Fall 2026"), "cs2810");
         assert_eq!(course_directory("CS 101"), "cs101");
         assert_eq!(course_directory("CS3520A Section 1"), "cs3520a");
+    }
+
+    #[test]
+    fn student_assignment_activity_uses_local_date_and_seasonal_zone_label() {
+        for (utc, local) in [
+            ("2026-01-15T06:00:00Z", "14 Jan 26 23:00 MST"),
+            ("2026-07-15T05:00:00Z", "14 Jul 26 23:00 MDT"),
+        ] {
+            let instant = DateTime::parse_from_rfc3339(utc).unwrap();
+            assert_eq!(format_local_timestamp(instant.timestamp(), Some(Denver)), local);
+        }
     }
 
     #[test]

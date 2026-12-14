@@ -8,9 +8,12 @@ name = "grind"
 path = "main.rs"
 
 [dependencies]
+chrono = { workspace = true, features = ["std"] }
+chrono-tz.workspace = true
 clap = { workspace = true, features = ["derive"] }
 http.workspace = true
 ignore.workspace = true
+libc.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 semver.workspace = true
