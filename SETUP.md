@@ -11,7 +11,7 @@ The Rust workspace uses the host toolchain for normal development:
     make -C grind test
 
 `make server` builds `codegrinder` for Alpine x86_64 with cargo-zigbuild and atomically publishes it to `mnt/server/codegrinder`.
-`make build` also publishes the server and stepper runners to production.
+`make build` publishes the server, stepper runners, and Linux AMD64 grind downloads to production.
 
 Use `make -C grind test TEST_ARGS=filter` or the equivalent server target for
 focused tests. Component tests run formatting checks and Clippy before tests.
@@ -45,6 +45,7 @@ Zig, and `cargo-zigbuild`. Install the four Rust targets with rustup:
     rustup target add x86_64-apple-darwin
     rustup target add aarch64-apple-darwin
 
+`make grind` publishes the Linux AMD64 client, download page, and updater.
 Build individual clients with `make grind-linux-amd64`,
 `make grind-linux-arm64`, `make grind-macos-amd64`, or
 `make grind-macos-arm64`. `make grind-dist` builds all four and copies

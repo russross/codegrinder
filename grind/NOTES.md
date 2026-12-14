@@ -38,10 +38,10 @@ Below the required version, attempt executable `update-grind` from `PATH` when a
 List and download
 -----------------
 
-`grind list` takes no arguments and calls `ListAssignments` with no search terms and no student context. Sort for presentation, retain per-course headings, and print aligned integer completion percentages from server scores, paths abbreviated with `~` and padded to the longest displayed path, then Canvas assignment titles. Do not number assignments. Empty results explain that assignments must first be launched from Canvas.
+See [the command specification](../AGENTS.md#grind-list) for `grind list` options, filtering and output.
 
-1. `grind sync` takes no arguments and lists assignments through the same endpoint. Select only the authenticated user's available assignments; do not recompute time policy. Warn and skip prerequisite-blocked assignments.
-2. Target `$workspace_root/$course_directory/$problem_set_id`. Fetch `GetAssignment` to validate the summary and obtain current per-problem steps. Existing matching `.grind` identity and progress mean the download is already present. An existing mismatched, incomplete, or unmanaged directory is reported and left in place, not overwritten or silently accepted as complete.
+1. `grind sync [-a] [-v]` lists assignments through the same endpoint. Select only the authenticated user's available assignments; do not recompute time policy. Warn and skip prerequisite-blocked assignments.
+2. Target `$workspace_root/$course_directory/$problem_set_id`. For selected sets, fetch `GetAssignment` to validate the summary and obtain current per-problem steps. Existing matching `.grind` identity and progress mean the download is already present. An existing mismatched, incomplete, or unmanaged directory is reported and left in place, not overwritten or silently accepted as complete.
 3. Create a temporary sibling of the final assignment directory. For every problem fetch `GetWorkspace(CURRENT)` with contents, without solutions, and write both owned file maps into the single-problem root or multi-problem subdirectory.
 4. Write complete `.grind` metadata into staging only after gathering the assignment. Rename staging to the final target after all files and metadata succeed. Recheck target existence before publication.
 5. On failure, discard staging rather than leave a partial final assignment. Downloads do not save commits, execute daycare, or alter the workspace-root configuration.
@@ -60,7 +60,7 @@ Automatic Git history
 Gathering a submission
 ----------------------
 
-Sync visits each problem in the configured workspace that matches an available assignment. Grade and action resolve one problem from the working directory. For each selected problem, fetch its `CURRENT` workspace at the local metadata step. Refresh system-owned files on disk. Build the commit only from official student paths, reading current local bytes rather than uploading the whole tree. Unknown local artifacts never become submitted student files.
+Sync visits each problem in the configured workspace selected by the [sync rules](../AGENTS.md#grind-sync). Grade and action resolve one problem from the working directory. For each selected problem, fetch its `CURRENT` workspace at the local metadata step. Refresh system-owned files on disk. Build the commit only from official student paths, reading current local bytes rather than uploading the whole tree. Unknown local artifacts never become submitted student files.
 
 Grade and action require every expected student file to exist and report missing paths before submission. Sync instead uses the current server bytes for missing student files, then restores those files locally after any required save. This distinction prevents sync from silently deleting missing official work while keeping execution inputs explicit.
 
@@ -70,10 +70,10 @@ Workspace commits carry the assignment key, problem, step, files, note, and time
 Sync
 ----
 
-1. `grind sync` takes no arguments, downloads missing sets, visits every problem in matching sets and only for changed student bytes calls `SaveWorkspaceCommit` with empty action and note `grind sync`.
+1. `grind sync` downloads missing sets, visits every problem in selected sets and only for changed student bytes calls `SaveWorkspaceCommit` with empty action and note `grind sync`.
 2. Receive the save status; do not route sync through runtime preparation. The TA saves owner files and metadata and ignores supplied grading fields.
 3. Even without a save, restore missing student files from the gathered fallback and remove files outside the official system/student path set. Prune empty directories while preserving `.git` directories and their contents.
-4. Print one directory-prefixed line per new set or changed problem. Use `downloaded new problem set` or join applicable fields with semicolons in order of save, system file updates, student file restorations and cleanup. Unchanged problems produce no output.
+4. Print one directory-prefixed line per new set or changed problem. Use `downloaded new problem set` or join applicable fields with semicolons in order of save, system file updates, student file restorations and cleanup. Use `-v` to include unchanged and skipped assignments. Use `-a` to bypass the .grind sync fingerprint. A saved grade completing the assignment triggers a full sync of that assignment.
 
 Sync skips linked assignment and problem directories, rejects links on official file paths, and removes extra links without traversing their targets. Warnings about skipped assignments go to stderr.
 

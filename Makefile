@@ -21,8 +21,7 @@ stepper:
 server:
 	$(MAKE) -C server
 
-grind:
-	$(MAKE) -C grind
+grind: grind-linux-amd64
 
 web:
 	$(MAKE) -C legacyweb

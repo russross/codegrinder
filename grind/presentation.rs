@@ -1,4 +1,3 @@
-use crate::config::{abbreviate_home, home_dir};
 use crate::error::{CliError, Result};
 use crate::proto::codegrinder::{
     AssignmentDownloadStatus, AssignmentKey, AssignmentListItem, AssignmentProblemProgress,
@@ -7,9 +6,12 @@ use crate::proto::codegrinder::{
 use chrono::DateTime;
 use chrono_tz::Tz;
 use libc::{localtime_r, strftime, tm};
+use prost_types::Timestamp;
 use std::collections::BTreeMap;
+use std::ffi::CStr;
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use std::{env, fs};
 
 pub fn course_directory(label: &str) -> String {
@@ -148,10 +150,14 @@ fn print_student_course_header(item: &AssignmentListItem) {
     println!("{}", "-".repeat(header.chars().count()));
 }
 
-fn problem_step_label(problem: &AssignmentProblemProgress) -> String {
+fn scoped_step(problem: &AssignmentProblemProgress) -> String {
     let position = problem.current_step_number - problem.first_step_number + 1;
     let count = problem.last_step_number - problem.first_step_number + 1;
-    let step = format!("{position}/{count}");
+    format!("{position}/{count}")
+}
+
+fn problem_step_label(problem: &AssignmentProblemProgress) -> String {
+    let step = scoped_step(problem);
     if problem.first_step_number > 1 {
         format!("{step} (step {})", problem.current_step_number)
     } else {
@@ -163,30 +169,90 @@ fn completion_percent(score: f64) -> i64 {
     (score * 100.0).round() as i64
 }
 
-pub fn print_assignment_list(items: &[AssignmentListItem], workspace_root: &Path) {
-    let paths: Vec<_> =
-        items.iter().map(|item| pretty_assignment_path(workspace_root, item)).collect();
-    let width = paths.iter().map(|path| path.chars().count()).max().unwrap_or(0);
-    let mut current_course_id = String::new();
-    for (item, path) in items.iter().zip(paths) {
-        let assignment = item.assignment.as_ref();
-        let course_id = assignment.map_or("", |assignment| assignment.course_id.as_str());
-        if course_id != current_course_id {
-            if !current_course_id.is_empty() {
-                println!();
-            }
-            current_course_id = course_id.to_owned();
-            println!("{}", item.course_name);
-            println!("{}", "-".repeat(item.course_name.len()));
+pub fn list_rows(items: &[AssignmentListItem], all: bool) -> Result<Vec<StudentAssignment<'_>>> {
+    let mut rows = Vec::new();
+    for item in items {
+        if !all && item.assignment_score >= 1.0 {
+            continue;
         }
-        let percent = completion_percent(item.assignment_score);
-        let title = assignment_title(item);
-        let suffix = if item.download_status() == AssignmentDownloadStatus::PrereqNotReady {
-            format!(" waiting for {}", item.prerequisite_problem_set_id)
-        } else {
-            String::new()
-        };
-        println!("{percent:>3}%  {path:<width$}  {title}{suffix}");
+        let key = item
+            .assignment
+            .as_ref()
+            .ok_or_else(|| CliError::Message("missing assignment key".into()))?;
+        rows.push((key, item));
+    }
+    rows.sort_by_key(|&(key, item)| {
+        let due = item.due_at.as_ref().map(|t| (t.seconds, t.nanos));
+        (&key.course_id, due.is_none(), due, &key.problem_set_id)
+    });
+    Ok(rows)
+}
+
+pub fn print_assignment_row(
+    key: &AssignmentKey,
+    item: &AssignmentListItem,
+    width: usize,
+    zone: Option<Tz>,
+) {
+    let due =
+        item.due_at.as_ref().map(|t| local_date(t.seconds, zone, c"%Y-%m-%d")).unwrap_or_default();
+    let percent = completion_percent(item.assignment_score);
+    let title = assignment_title(item).replace(['\r', '\n'], " ");
+    let suffix = if item.download_status() == AssignmentDownloadStatus::PrereqNotReady {
+        format!(" waiting for {}", item.prerequisite_problem_set_id)
+    } else {
+        String::new()
+    };
+    println!("{percent:>3}%  {due:<10}  {:<width$}  {title}{suffix}", key.problem_set_id);
+}
+
+fn assignment_dates(item: &AssignmentListItem, zone: Option<Tz>, now: Timestamp) -> String {
+    let time = |t: &Timestamp| local_date(t.seconds, zone, c"%Y-%m-%d %H:%M");
+    let nanos = |t: &Timestamp| i128::from(t.seconds) * 1_000_000_000 + i128::from(t.nanos);
+    let now = nanos(&now);
+    let mut dates = Vec::with_capacity(3);
+    if let Some(due) = &item.due_at {
+        let late = now - nanos(due);
+        let mut label = format!("Due at {}", time(due));
+        if item.assignment_score < 1.0 && late > 0 {
+            let days = late.unsigned_abs().div_ceil(86_400_000_000_000);
+            let unit = if days == 1 { "day" } else { "days" };
+            label.push_str(&format!(" ({days} {unit} late)"));
+        }
+        dates.push(label);
+    }
+    if let Some(open) = &item.unlock_at {
+        let verb = if now >= nanos(open) { "Opened" } else { "Opens" };
+        dates.push(format!("{verb} at {}", time(open)));
+    }
+    if let Some(close) = &item.lock_at {
+        let verb = if now >= nanos(close) { "Closed" } else { "Closes" };
+        dates.push(format!("{verb} at {}", time(close)));
+    }
+    dates.join(", ")
+}
+
+pub fn print_assignment_details(
+    item: &AssignmentListItem,
+    problems: &[AssignmentProblemProgress],
+    zone: Option<Tz>,
+    now: SystemTime,
+) {
+    let dates = assignment_dates(item, zone, now.into());
+    if !dates.is_empty() {
+        println!("      {dates}");
+    }
+    let width = if problems.len() == 1 {
+        1
+    } else {
+        problems.iter().map(|p| p.problem_id.chars().count()).max().unwrap_or(0)
+    };
+    for problem in problems {
+        let percent = completion_percent(problem.problem_score);
+        let step = scoped_step(problem);
+        let dir = if problems.len() == 1 { "." } else { &problem.problem_id };
+        let note = problem.step_note.replace(['\r', '\n'], " ");
+        println!("      {percent:>3}%  {step:>5}  {dir:<width$}  {note}");
     }
 }
 
@@ -250,20 +316,6 @@ fn assignment_title(item: &AssignmentListItem) -> String {
     }
 }
 
-fn pretty_assignment_path(workspace_root: &Path, item: &AssignmentListItem) -> String {
-    let assignment = item.assignment.as_ref();
-    let root = if workspace_root.as_os_str().is_empty() {
-        home_dir()
-    } else {
-        workspace_root.to_path_buf()
-    };
-    abbreviate_home(
-        &root
-            .join(course_directory(&item.course_name))
-            .join(assignment.map_or("", |assignment| assignment.problem_set_id.as_str())),
-    )
-}
-
 fn assignment_sort_key(item: &AssignmentListItem) -> (&str, i64, i64, &str, &str) {
     let assignment = item.assignment.as_ref();
     (
@@ -275,7 +327,7 @@ fn assignment_sort_key(item: &AssignmentListItem) -> (&str, i64, i64, &str, &str
     )
 }
 
-fn local_time_zone() -> Option<Tz> {
+pub fn local_time_zone() -> Option<Tz> {
     let source = env::var_os("TZ")
         .or_else(|| fs::read_link("/etc/localtime").ok().map(PathBuf::into_os_string))?;
     let name = source.to_str()?;
@@ -285,11 +337,18 @@ fn local_time_zone() -> Option<Tz> {
 }
 
 fn format_local_timestamp(seconds: i64, timezone: Option<Tz>) -> String {
+    local_date(seconds, timezone, c"%d %b %y %H:%M %Z")
+}
+
+fn local_date(seconds: i64, timezone: Option<Tz>, pattern: &CStr) -> String {
     if let Some(timezone) = timezone {
         let Some(instant) = DateTime::from_timestamp_secs(seconds) else {
             return "Invalid timestamp".to_owned();
         };
-        return instant.with_timezone(&timezone).format("%d %b %y %H:%M %Z").to_string();
+        return instant
+            .with_timezone(&timezone)
+            .format(pattern.to_str().expect("ASCII date format"))
+            .to_string();
     }
 
     // The system also accepts localtime files and POSIX TZ strings without IANA names.
@@ -301,12 +360,7 @@ fn format_local_timestamp(seconds: i64, timezone: Option<Tz>) -> String {
     let mut buffer = [0; 64];
     // Pass the initialized tm and the full size of the writable buffer.
     let len = unsafe {
-        strftime(
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            c"%d %b %y %H:%M %Z".as_ptr(),
-            local.as_ptr(),
-        )
+        strftime(buffer.as_mut_ptr().cast(), buffer.len(), pattern.as_ptr(), local.as_ptr())
     };
     if len == 0 {
         return "Invalid timestamp".to_owned();
@@ -317,14 +371,37 @@ fn format_local_timestamp(seconds: i64, timezone: Option<Tz>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        course_directory, format_local_timestamp, print_assignment_list, problem_step_label,
+        assignment_dates, course_directory, format_local_timestamp, list_rows, problem_step_label,
         sorted_student_assignment_items,
     };
     use crate::proto::codegrinder::{AssignmentKey, AssignmentListItem, AssignmentProblemProgress};
     use chrono::DateTime;
     use chrono_tz::America::Denver;
     use prost_types::Timestamp;
-    use std::path::Path;
+
+    #[test]
+    fn verbose_dates_omit_missing_fields_and_round_up_elapsed_days() {
+        let stamp = |seconds| Timestamp { seconds, nanos: 0 };
+        let dates =
+            |item: &AssignmentListItem, now| assignment_dates(item, Some(Denver), stamp(now));
+        let mut item = AssignmentListItem::default();
+        assert_eq!(dates(&item, 0), "");
+        item.due_at = Some(stamp(0));
+        assert_eq!(dates(&item, 0), "Due at 1969-12-31 17:00");
+        assert_eq!(dates(&item, 86400), "Due at 1969-12-31 17:00 (1 day late)");
+        item.unlock_at = Some(stamp(-3600));
+        item.lock_at = Some(stamp(172800));
+        assert_eq!(
+            dates(&item, 86401),
+            "Due at 1969-12-31 17:00 (2 days late), Opened at 1969-12-31 16:00, Closes at 1970-01-02 17:00"
+        );
+        item.assignment_score = 1.0;
+        item.unlock_at = None;
+        assert_eq!(dates(&item, 172800), "Due at 1969-12-31 17:00, Closed at 1970-01-02 17:00");
+        item.due_at = None;
+        item.unlock_at = Some(stamp(0));
+        assert_eq!(dates(&item, -1), "Opens at 1969-12-31 17:00, Closes at 1970-01-02 17:00");
+    }
 
     #[test]
     fn course_directory_normalizes_common_course_names() {
@@ -345,19 +422,29 @@ mod tests {
     }
 
     #[test]
-    fn assignment_list_formatting_does_not_panic() {
-        let items = vec![AssignmentListItem {
-            assignment: Some(AssignmentKey {
-                user_id: "u1".to_string(),
-                course_id: "c1".to_string(),
-                problem_set_id: "sorting".to_string(),
-            }),
-            course_name: "CS 2810".to_string(),
-            assignment_title: "Sorting lab".to_string(),
-            assignment_score: 1.0,
-            ..AssignmentListItem::default()
-        }];
-        print_assignment_list(&items, Path::new("/tmp"));
+    fn list_filters_before_sorting_by_due_then_id() {
+        let row = |id: &str, seconds: Option<i64>, assignment_score| AssignmentListItem {
+            assignment: Some(AssignmentKey { problem_set_id: id.into(), ..Default::default() }),
+            due_at: seconds.map(|seconds| Timestamp { seconds, nanos: 0 }),
+            assignment_score,
+            ..Default::default()
+        };
+        let items = [
+            row("b", None, 0.),
+            row("z", Some(2), 0.),
+            row("a", None, 0.),
+            row("y", Some(2), 0.999),
+            row("x", Some(1), 1.),
+        ];
+        let ids = |all| {
+            list_rows(&items, all)
+                .unwrap()
+                .into_iter()
+                .map(|(key, _)| key.problem_set_id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(false), ["y", "z", "a", "b"]);
+        assert_eq!(ids(true), ["x", "y", "z", "a", "b"]);
     }
 
     #[test]

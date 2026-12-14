@@ -11,6 +11,7 @@ mod files;
 mod presentation;
 pub mod proto;
 mod student;
+mod sync_cache;
 mod transcript;
 mod version;
 mod workspace_checks;
@@ -59,10 +60,20 @@ enum Command {
     Upgrade,
     #[command(about = "login to codegrinder server")]
     Login(LoginArgs),
-    #[command(about = "list all of your active assignments")]
-    List(ExtraArgs),
-    #[command(about = "download new assignments, save work, etc., for all problems")]
-    Sync(ExtraArgs),
+    #[command(about = "list incomplete assignments by course")]
+    List {
+        #[arg(short, long, help = "include completed assignments")]
+        all: bool,
+        #[arg(short, long, help = "show dates and problem progress")]
+        verbose: bool,
+    },
+    #[command(about = "download new assignments and sync changed work")]
+    Sync {
+        #[arg(short, long, help = "fully sync every available assignment")]
+        all: bool,
+        #[arg(short, long, help = "also report unchanged and skipped assignments")]
+        verbose: bool,
+    },
     #[command(about = "submit your work for grading")]
     Grade(ExtraArgs),
     #[command(about = "run an action on the server")]
@@ -279,8 +290,8 @@ async fn dispatch(cli: Cli, roles: Roles) -> Result<()> {
         }
         Some(Command::Upgrade) => client::command_upgrade().await,
         Some(Command::Login(args)) => author::command_login(args.login_args, trace).await,
-        Some(Command::List(args)) => assignment::command_list(args.extra, trace).await,
-        Some(Command::Sync(args)) => assignment::command_sync(args.extra, trace).await,
+        Some(Command::List { all, verbose }) => assignment::command_list(all, verbose, trace).await,
+        Some(Command::Sync { all, verbose }) => assignment::command_sync(all, verbose, trace).await,
         Some(Command::Grade(args)) => student::command_grade(args.extra, trace).await,
         Some(Command::Action(args)) => student::command_action(args.action_args, trace).await,
         Some(Command::Reset(args)) => student::command_reset(args.reset_args, trace).await,

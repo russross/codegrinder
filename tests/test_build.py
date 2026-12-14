@@ -173,6 +173,29 @@ class BuildTests(unittest.TestCase):
         self.make("grind", "clean-dist")
         self.assertFalse((self.root / "mnt/grind/update-grind").exists())
 
+    def test_grind_compresses_only_changed_or_missing_downloads(self) -> None:
+        self.write("grind/input.txt", "first executable")
+        self.make("grind", "grind-linux-amd64")
+        directory = self.root / "mnt/grind"
+        paths = [directory / name for name in (
+            "grind.linux_amd64", "grind.linux_amd64.br", "index.html.br", "update-grind.br",
+        )]
+        published = [path.stat().st_ino for path in paths]
+
+        # The Cargo fixture rewrites its output on every invocation.
+        self.make("grind", "grind-linux-amd64")
+        self.assertEqual([path.stat().st_ino for path in paths], published)
+
+        binary, compressed = paths[:2]
+        self.write("grind/input.txt", "replacement executable")
+        self.make("grind", "grind-linux-amd64")
+        self.assertEqual(binary.read_text(), "replacement executable")
+        self.assertEqual(subprocess.check_output(["brotli", "-d", "-c", str(compressed)]), binary.read_bytes())
+        compressed.unlink()
+        self.make("grind", "grind-linux-amd64")
+        decoded = subprocess.check_output(["brotli", "-d", "-c", str(compressed)])
+        self.assertEqual(decoded, binary.read_bytes())
+
     def test_upstream_sdk_make_targets(self) -> None:
         self.write("macos-minimal-sdk/src/usr/include/stdio.h", "header")
         self.write("macos-minimal-sdk/src/x86_64/libSystem.s", "x86 stubs")

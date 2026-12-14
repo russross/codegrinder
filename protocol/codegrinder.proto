@@ -192,6 +192,7 @@ message AssignmentListItem {
   double assignment_score = 12;
   string prerequisite_problem_set_id = 13;
   google.protobuf.Timestamp last_activity_at = 14; // Latest saved work for student inspection.
+  optional string sync_revision = 15; // Opaque owner workspace hint. Absent means check fully.
 }
 
 // Response for ListAssignments

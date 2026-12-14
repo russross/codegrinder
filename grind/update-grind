@@ -335,7 +335,11 @@ download() {
 
     if command -v curl >/dev/null 2>&1; then
         downloader_found=true
-        if curl --fail --silent --show-error --location --max-redirs 3 \
+        set --
+        case " $(curl --version 2>/dev/null) " in
+            *' brotli '*) set -- --compressed --header 'Accept-Encoding: br' ;;
+        esac
+        if curl "$@" --fail --silent --show-error --location --max-redirs 3 \
             --proto '=https' --proto-redir '=https' --tlsv1.2 \
             "$url" -o "$destination"; then
             return

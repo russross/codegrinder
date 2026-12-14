@@ -1,3 +1,4 @@
+use crate::assignment::sync_completed;
 use crate::automatic_git::{Event, Snapshot};
 use crate::client::Session;
 use crate::config::{
@@ -118,6 +119,11 @@ pub async fn command_grade(extra: Vec<String>, trace: ApiTrace) -> Result<()> {
         println!("step {} passed", saved_commit.step);
         if student.workspace.step_number >= student.workspace.last_step_number {
             println!("you have completed all steps for this problem");
+            if saved.save_status == CommitSaveStatus::Saved as i32
+                && let Err(error) = sync_completed(&mut session, &student.dotfile).await
+            {
+                eprintln!("warning: grade saved, but assignment sync failed: {error}");
+            }
         } else {
             let next_step_number = student.workspace.step_number + 1;
             println!("moving to step {next_step_number}");

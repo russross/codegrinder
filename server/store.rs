@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, Statement, params};
+use sha2::{Digest, Sha256};
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -124,6 +125,7 @@ pub fn list_assignments(
             prerequisite_problem_set_id: row
                 .get::<_, Option<String>>("prerequisite_problem_set_id")?
                 .unwrap_or_default(),
+            sync_revision: None,
             last_activity_at: timestamp_opt(row.get("last_activity_at")?).map_err(to_sql_err)?,
         })
     })?;
@@ -140,6 +142,7 @@ pub fn list_assignments(
         }
     }
     let mut items = visible;
+    let mut revision = conn.prepare(SYNC_REVISION_SQL)?;
     for item in &mut items {
         let Some(key) = item.assignment.as_ref() else {
             return Err(AppError::Internal(
@@ -147,8 +150,36 @@ pub fn list_assignments(
             ));
         };
         item.problems = list_assignment_problems(conn, &key.problem_set_id)?;
+        if !include_student_context {
+            item.sync_revision = Some(sync_revision(&mut revision, key)?);
+        }
     }
     Ok(items)
+}
+
+// Include earlier slices because their saved files can seed the current workspace.
+// Hash ordered metadata only, without reading file contents or grading output.
+const SYNC_REVISION_SQL: &str = "WITH RECURSIVE sources(problem_set_id) AS (
+            SELECT ?1
+            UNION
+            SELECT continues_problem_set_id FROM sources NATURAL JOIN problem_sets
+            WHERE continues_problem_set_id IS NOT NULL
+         )
+         SELECT json_array(problem_set_id, problem_set_updated_at, problem_id,
+                           first_step, last_step, problem_updated_at, step_number, commit_updated_at)
+         FROM sources NATURAL JOIN problem_sets NATURAL JOIN problem_set_problems
+         NATURAL JOIN problems
+         LEFT JOIN (SELECT problem_set_id, problem_id, step_number, commit_updated_at FROM commits
+                    WHERE user_id = ?2 AND course_id = ?3) USING (problem_set_id, problem_id)
+         ORDER BY problem_set_id, problem_id, step_number";
+
+fn sync_revision(stmt: &mut Statement<'_>, key: &AssignmentKey) -> AppResult<String> {
+    let mut hash = Sha256::new();
+    let mut rows = stmt.query(params![key.problem_set_id, key.user_id, key.course_id])?;
+    while let Some(row) = rows.next()? {
+        hash.update(row.get::<_, String>(0)?);
+    }
+    Ok(hex::encode(hash.finalize()))
 }
 
 fn list_assignment_problems(
@@ -1117,6 +1148,28 @@ mod tests {
             .assignment_score;
         assert_eq!(slice_score, 1.0);
         assert_eq!(slice.problems[0].problem_score, slice_score);
+    }
+
+    #[test]
+    fn owner_revision_tracks_dependencies_and_saved_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_test_connection(&dir.path().join("db.sqlite")).unwrap();
+        seed_store_fixture(&conn);
+        insert_assignment(&conn, "student", "base", None, None);
+        let revision = || {
+            list_assignments(&conn, &user(&conn, "student"), &[], false, true)
+                .unwrap()
+                .remove(0)
+                .sync_revision
+                .unwrap()
+        };
+        let first = revision();
+        assert_eq!(first, revision());
+        save_problem_type_files(&conn, "python", &BTreeMap::new()).unwrap();
+        let second = revision();
+        assert_ne!(first, second);
+        insert_commit(&conn, "student", "base", 1, true, &[("answer.txt", b"passed")]);
+        assert_ne!(second, revision());
     }
 
     #[test]

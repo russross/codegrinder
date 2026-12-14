@@ -317,6 +317,12 @@ pub fn save_problem_type_files(
             params![problem_type, path, content],
         )?;
     }
+    // Canonical files are part of every dependent problem's workspace.
+    conn.execute(
+        "UPDATE problems SET problem_updated_at = ?
+         WHERE problem_id IN (SELECT problem_id FROM problem_steps WHERE problem_type = ?)",
+        params![db_time(now_utc()), problem_type],
+    )?;
     load_problem_type(conn, problem_type)
 }
 

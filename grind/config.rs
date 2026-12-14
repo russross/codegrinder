@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tempfile::NamedTempFile;
 
 pub const DOT_FILE_NAME: &str = ".grind";
 pub const DEFAULT_RPC_TIMEOUT_SECONDS: u64 = 10;
@@ -73,14 +75,14 @@ pub struct AuthenticatedUser {
     pub roles: Roles,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct AssignmentRef {
     pub user_id: String,
     pub course_id: String,
     pub problem_set_id: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct ProblemInfo {
     pub problem_id: String,
     pub step: i64,
@@ -88,6 +90,7 @@ pub struct ProblemInfo {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DotFile {
+    pub sync_fingerprint: Option<String>,
     pub assignment: AssignmentRef,
     pub problems: BTreeMap<String, ProblemInfo>,
     pub path: PathBuf,
@@ -108,6 +111,7 @@ struct RawConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RawDotFile {
+    sync_fingerprint: Option<String>,
     assignment: AssignmentRef,
     problems: BTreeMap<String, ProblemInfo>,
 }
@@ -219,14 +223,24 @@ pub fn load_dotfile(path: &Path) -> Result<DotFile> {
         .map_err(|error| CliError::Io(format!("unable to read {}: {error}", path.display())))?;
     let raw: RawDotFile = toml::from_str(&contents)
         .map_err(|error| CliError::Toml(format!("invalid {}: {error}", path.display())))?;
-    Ok(DotFile { assignment: raw.assignment, problems: raw.problems, path: path.to_path_buf() })
+    Ok(DotFile {
+        sync_fingerprint: raw.sync_fingerprint,
+        assignment: raw.assignment,
+        problems: raw.problems,
+        path: path.to_path_buf(),
+    })
 }
 
 pub fn save_dotfile(dotfile: &DotFile) -> Result<()> {
-    let raw =
-        RawDotFile { assignment: dotfile.assignment.clone(), problems: dotfile.problems.clone() };
+    let raw = RawDotFile {
+        sync_fingerprint: dotfile.sync_fingerprint.clone(),
+        assignment: dotfile.assignment.clone(),
+        problems: dotfile.problems.clone(),
+    };
     let contents = toml::to_string(&raw)?;
-    fs::write(&dotfile.path, contents).map_err(|error| {
+    let mut temp = NamedTempFile::new_in(dotfile.path.parent().unwrap_or(Path::new(".")))?;
+    temp.write_all(contents.as_bytes())?;
+    temp.persist(&dotfile.path).map_err(|error| {
         CliError::Io(format!("unable to write {}: {error}", dotfile.path.display()))
     })?;
     Ok(())
@@ -348,6 +362,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join(".grind");
         let dotfile = DotFile {
+            sync_fingerprint: None,
             assignment: AssignmentRef {
                 user_id: "u1".to_string(),
                 course_id: "c1".to_string(),

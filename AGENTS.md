@@ -49,11 +49,12 @@ For Rust `grind` client checks:
 
 - The Rust client under `grind/` is the default command-line client.
 - Build it with `make -C grind`; use `make -C grind check` for formatting and Clippy, and `make -C grind test` for those checks followed by CLI tests. Pass `TEST_ARGS=...` to select specific Cargo tests.
-- The repo-level Rust workspace owns shared dependency versions, the single `Cargo.lock`, and the shared `target/` build cache. The repo-level `make build` and `make test` targets build and check the Rust server and the Rust `grind` client.
+- The repo-level Rust workspace owns shared dependency versions, the single `Cargo.lock`, and the shared `target/` build cache. The repo-level `make grind` publishes Linux AMD64 downloads through `grind-linux-amd64`, including the download page and updater. The repo-level `make build` includes that publication, and `make grind-dist` publishes all four platforms. The repo-level `make test` checks the Rust server, grind, and stepper.
 
 For build workflows and routine validation:
 
 - Use the component Makefiles and invoke builds in other directories with `make -C ...`. Cargo owns Rust dependency tracking; Make owns component sequencing, generated web files, SDK inputs, and deployment publication.
+- Rust publication preserves deployed files when their bytes match the build output. Grind download publication regenerates Brotli sidecars only when the published bytes change or a sidecar is missing or older than its published file.
 - Deployment assets live under ignored `mnt/`, which has no Makefile. Browser sources live in `client/` and `legacyweb/`, with staged builds under `build/`. Grind downloads publish under `mnt/grind/`; the server publishes to `mnt/server/codegrinder`, and Caddy must block `/server` and its descendants.
 - Keep `macos-minimal-sdk/` synced with upstream without local changes. As an exception to component-owned cleanup, the root Makefile directly removes its generated sysroots, downloads, and `hello` test executable for both `mostlyclean` and `clean`; the upstream SDK has no `mostlyclean` target.
 - Do not routinely build from `clean` or `mostlyclean`. Use incremental Make rules. An incremental build that misses a dependency is a build bug to fix, not a reason to rebuild from scratch.
@@ -135,6 +136,7 @@ Automatic Git history
 
 - `grind upgrade` takes no arguments and uses the configured server hostname without contacting the server.
 - It runs executable `update-grind` from `PATH` with arguments `grind` and the server hostname, even when the current version is supported.
+- The updater requests only Brotli HTTP compression when curl advertises Brotli support. Other download paths use the uncompressed response.
 - On success, it prints `grind upgraded successfully` and exits with status 0. Upgrade failure exits unsuccessfully; a missing updater produces upgrade guidance.
 
 # `grind login`
@@ -148,14 +150,10 @@ Automatic Git history
 
 # `grind list`
 
-- `grind list` takes no arguments.
-- It lists assignments visible to the logged-in user by calling `ListAssignments` with no search terms and without student context.
-- The server owns assignment visibility, ordering-independent content, availability status, due dates, and user authorization.
-- Some assignments may be hidden from the student by the server when their IP address is filtered, but instructors see all assignments for the courses where they are instructors
-- `grind` sorts the returned assignment items for presentation only; sorting must not change which assignments exist or which are downloadable.
-- `grind` keeps per-course headers, then displays each assignment with aligned integer completion percentage, configured workspace path abbreviated with `~` and padded to the longest displayed path, then Canvas title.
-- Per-assignment `grind list` output must not include numbered list prefixes.
-- If no assignments are returned, `grind` explains that assignments must be launched from Canvas before command-line access.
+- `grind list [-a|--all] [-v|--verbose]` calls `ListAssignments` without search terms or student context. Hide full scores by default and include them with `-a`. Distinguish an empty list needing a Canvas launch from all assignments being complete.
+- Group by course with an underlined course name and home-abbreviated course path. Align integer completion, local due date, problem set directory and Canvas title. Sort by ascending due time, undated last, using problem set ID for ties and undated entries. Preserve prerequisite notices.
+- With `-v`, fetch `GetAssignment` only for displayed rows. Show available local dates on one indented, comma-separated line in order of Due at, Opens/Opened at, Closes/Closed at. Use past tense at or after each boundary. Append elapsed days late to a past due date only for incomplete assignments, rounding partial 24-hour days up. Omit the line if no dates exist. Show each problem’s percentage, step within the assignment scope, subdirectory (`.` for a singleton) and current step note.
+- The server controls visibility, availability, scores and dates. IP restrictions may hide assignments from students. Course instructors see all assignments in their courses.
 
 
 # Assignment Availability and Locking
@@ -182,7 +180,7 @@ Automatic Git history
 - Downloads must stage into a temporary sibling directory and rename into place only after all files and `.grind` metadata are written.
 - A partially downloaded assignment directory without valid `.grind` metadata must not be treated as a completed assignment.
 - `.grind` is TOML. It records assignment identity and per-problem `problem_id` and current `step`; assignment progress does not expose full problem `total_steps`.
-- Sync every problem in existing directories only when `.grind` assignment identity and problem metadata match the server's current assignment summary.
+- For selected assignments, sync every problem in existing directories only when `.grind` assignment identity and problem metadata match the server's current assignment summary.
 - Workspace file state has three current meanings: unspecified/missing request state, current saved/student state, and step-start reset state.
 - `WORKSPACE_FILE_STATE_UNSPECIFIED` means the caller omitted a required choice and `GetWorkspace` must reject it.
 - `GetWorkspace` must reject unspecified and unknown file-state enum values.
@@ -190,7 +188,9 @@ Automatic Git history
 - `lock_at` does not prevent `grind sync`; only `unlock_at` controls download availability, and only for students.
 - `grind sync` skips `ASSIGNMENT_DOWNLOAD_STATUS_PREREQ_NOT_READY` assignments and prints a warning that the prerequisite assignment is not ready.
 
-- `grind sync` has no arguments.
+- `grind sync [-a|--all] [-v|--verbose]` checks all visible owner assignments. Always download new available sets and fully sync available sets containing the current directory. `--all` forces the previous full run. `--verbose` reports unchanged and skipped assignments too. Workspace and Git checks still cover all listed sets.
+- Skip per-assignment RPCs only when the optional owner ListAssignments sync revision and a local fingerprint both match the last successful sync in .grind. Missing cache data, older servers and uncertain scans require a full check. Fingerprint assignment identity, steps and sorted tree metadata (paths, kinds, file sizes and modification times), excluding .git trees and managed .grind. Never follow links during scans.
+- The opaque server revision covers problem set membership and scope, set and problem update times and owner commit times including continuation sources. Canonical type file replacements touch dependent problems. Use existing second precision. Record the revision observed before syncing, so a save can cause one extra check. These hints never authorize access or replace full validation on selected assignments.
 - `grind` must validate each assignment against `.grind`, warn and skip mismatches, and for each problem fetch `GetWorkspace` with `WORKSPACE_FILE_STATE_CURRENT`, refresh system-owned files, and submit only student-owned files.
 - `grind sync` must call `SaveWorkspaceCommit` only when local student bytes differ from CURRENT. Sync persists files only.
 - The submitted `Commit` must have empty `action` and note `grind sync`.
@@ -200,7 +200,7 @@ Automatic Git history
 - After `lock_at`, sync still persists owner files. This does not apply to instructors, who are unaffected by `lock_at` and `unlock_at`.
 - Non-owner saves must not persist files and must not silently become owner saves.
 - Submitted commit paths must be normalized server-side and must be student-owned paths from the problem-step solution whitelist.
-- Print `PATH: downloaded new problem set` after publication. For each changed problem print its directory and semicolon-separated applicable fields `saved to server`, `updated FILES` (system), `restored FILES` (missing student files from CURRENT), `deleted extra files`. Unchanged problems are silent.
+- Print `PATH: downloaded new problem set` after publication. For each changed problem print its directory and semicolon-separated applicable fields `saved to server`, `updated FILES` (system), `restored FILES` (missing student files from CURRENT), `deleted extra files`. Unchanged problems are silent by default.
 - Even without a save, `grind sync` removes local files outside the official workspace path set for the current problem step and prunes empty directories.
 - Sync cleanup must preserve `.git` directories and their contents.
 - After sync, report unexpected immediate entries in course and multi-problem set directories without removing them. Use all listed owner assignments including unavailable sets. Ignore `.git` and `.gitignore` at both levels and the managed `.grind` file in problem set roots.
@@ -226,6 +226,7 @@ Automatic Git history
 - Commit save policy belongs in SQLite views. Server code maps the view result to protocol status and does not duplicate ownership policy.
 - Submitted commit paths must be normalized server-side and must be student-owned paths from the problem-step solution whitelist.
 - Passing grade means the returned grade result has `report_card.passed` and `score == 1.0`; `grind` then advances local `.grind` to the next step or reports completion.
+- After a saved owner pass on a final step, check GetAssignment. When all scoped problems are complete, report assignment completion and fully sync that assignment in its local directory, including cleanup and Git reporting. A sync failure warns without changing the grade result.
 - If grade was locked, the final `grind` line must say the grade was not posted to the LMS because the assignment is locked.
 
 # `grind action`
