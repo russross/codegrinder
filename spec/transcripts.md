@@ -1,7 +1,7 @@
-Rust stepper design
-===================
+Transcript execution and feedback
+=================================
 
-This document specifies the implemented Rust library and standalone runner. The behavioral reference is the vendored `tests/support/stepper.sh`, copied from `problemtypes/common/stepper.sh`; tests do not depend on the problemtypes copy. `tests/stepper.sh` supplies process-level regression cases. The port preserves the shell protocol and feedback except for finer timing, the explicitly selected replacement of sed transforms with a small built-in syntax, and escaping invalid UTF-8 and XML-forbidden characters in grading reports.
+Stepper runs a command against each byte-oriented transcript, sends input after the expected output arrives, and reports the first difference. Feedback mode stops on the first failed case. Grade mode runs the whole suite and publishes JUnit results. The [process regression suite](../stepper/tests/README.md) includes the vendored shell reference and embedding checks.
 
 
 Execution and storage
@@ -9,13 +9,11 @@ Execution and storage
 
 Use one synchronous process, one thread, and a `poll` loop over the child's stdout, stderr, stdin when a write is pending, and a signal-notification pipe. Launch one student process per valid test. There are no reader, writer, clock, logger, or per-record helper processes. Use ordinary Rust collections and byte slices; no async runtime, regular-expression engine, XML parser, terminal library, or general event framework.
 
-Read one transcript into a byte vector. Records refer to ranges in that vector rather than allocating individual strings. Retain each captured stream in a growing byte vector, with offsets for scanning complete lines and committing matched bytes. This makes comparisons and failure-context slicing straightforward. Keep data for only the current case. Ordinary successful dialogue is written and flushed immediately and need not be retained for grading. Retain the substituted command and final failure text, which are the parts needed by XML.
+Read one transcript into a byte vector. Records refer to ranges in that vector rather than allocating individual strings. Retain each captured stream in a growing byte vector, with offsets for scanning complete lines and committing matched bytes. This makes comparisons and failure-context slicing straightforward. Keep data for only the current case. Ordinary successful dialogue is written and flushed immediately and need not be retained for grading. Retain the substituted command and final failure text, which are the text needed by XML.
 
 There are no temporary capture files or private working directories. A grading run retains serialized testcase elements until publishing the report through a temporary file in the destination directory. Memory is proportional to the current transcript, its captured output, and accumulated report text. The 20,000-byte failure display limit is not a capture quota. Do not silently introduce a quota or truncate comparison data. Measure real workloads before adding compaction, spooling, or resource-limit configuration.
 
 Use `std` for storage, filesystem operations, monotonic time, and process creation. `libc` is the sole dependency for platform declarations and direct calls such as `poll`, `fcntl`, `sigaction`, `read`, `write`, and `kill`. Unsafe descriptor operations and platform differences live in the private `sys` module. The invocation guard sets umask before creating any files or children and restores it afterward. Use `OwnedFd` for owned signal-pipe descriptors and standard owned child-pipe types for student I/O; keep raw descriptor borrowing local to system calls.
-
-The alternatives are handwritten ABI declarations, which eliminate one Cargo dependency but require maintaining target-specific layouts and constants, or `rustix`, which provides typed syscall wrappers and feature selection. The recommended `libc` approach fits the requested direct interface without hand-maintaining signal structures. Neither a dependency count nor an API style proves a smaller binary; compare release artifacts before making further size changes. API references: [libc signal declarations](https://docs.rs/libc/latest/libc/struct.sigaction.html), [rustix poll](https://docs.rs/rustix/latest/rustix/event/fn.poll.html), and [standard process creation](https://doc.rust-lang.org/std/process/struct.Command.html).
 
 
 Library and multicall dispatch
@@ -23,7 +21,7 @@ Library and multicall dispatch
 
 `stepper::main() -> ExitCode` reads process arguments after `argv[0]` and delegates to `stepper::run(args) -> ExitCode`. The latter accepts an iterator of `OsString` arguments excluding the program name. Both are command-line mode entry points: they read `STEPPER_*` from the environment, use the current directory and standard streams, print diagnostics, and return the existing exit statuses. Neither exits the embedding process. Configuration and runner internals stay private.
 
-An embedding binary examines the original invocation name before initializing its other modes. `stepper::invoked_as_stepper(&OsStr) -> bool` compares its basename with `stepper` without canonicalizing, resolving symlinks, or accessing the filesystem. A symlink named `stepper` therefore selects this mode even when the executable has another name. Other names dispatch to the host's own modes. `examples/multicall.rs` is a complete compilable dispatch example; `src/main.rs` is the standalone wrapper.
+An embedding binary examines the original invocation name before initializing its other modes. `stepper::invoked_as_stepper(&OsStr) -> bool` compares its basename with `stepper` without canonicalizing, resolving symlinks, or accessing the filesystem. A symlink named `stepper` therefore selects this mode even when the executable has another name. Other names dispatch to the host's own modes. See the [multicall example](../stepper/examples/multicall.rs) and the [standalone entry point](../stepper/src/main.rs).
 
 Call on the main thread before creating application worker threads. At entry, a process-local atomic guard rejects another active stepper call with status 2. It records the current umask and installs 077. Next, `Signals` installs temporary handlers, retaining the host's originals. After case execution and child cleanup, handlers restore first, then the original umask restores, then the guard releases its active flag. Ordinary failures, invalid configuration, signal interruption, and unwinding all follow the same ownership order. Successful and interrupted calls return through the host's own code. The API is not a general background service sharing process-wide signal ownership with other active subsystems.
 
@@ -47,7 +45,7 @@ Use closed enums for actions, streams, and failures. Use byte-oriented Unix argu
 | `Manager`          | Transcript, live process, current phase, pending/authorized input, display cursors, last progress instant.     |
 | `Live`             | Child, pipe ownership, both captures, observed child exit, cleanup-completion flag.                           |
 | `Failure`          | Output kind and stream, timeout stage, premature stdin closure, or nonzero exit.                              |
-| `CaseResult`       | Elapsed duration and optional failure log containing command display followed by the failure report.          |
+| `CaseResult`       | Elapsed duration, partial credit, and optional failure log with the command display and failure report.          |
 
 `OutputKind` has `Incorrect`, `Missing`, `Early`, and `Extra`. `WaitStage` has `Stdout`, `Stderr`, `InputDelivery`, and `Termination`. Keep the child's exit code or terminating signal distinct until rendering the shell-compatible status number. Parser errors derive source locations directly from record indexes. Runner I/O failures use `Error` separately from student failures.
 
@@ -73,7 +71,7 @@ Input-path template
 
 The sed-program interface in `STEPPER_INPUT_TRANSFORM` is replaced with a template. Default: `@STEM@.input`. `@STEM@` expands to the entire transcript path with its final `.transcript` suffix removed; `@TRANSCRIPT@` expands to the unchanged transcript path; `@@` produces a literal `@`. Everything else is literal, and unknown or unclosed tokens are configuration errors. Expansion is one pass: substituted bytes are not scanned for more tokens.
 
-For `inputs/easy1.transcript`, the default produces `inputs/easy1.input`; `@TRANSCRIPT@.data` produces `inputs/easy1.transcript.data`. This preserves directories and spaces without a path-normalization step. The transformed path need not exist: stepper only substitutes it into argv. Existing custom sed settings require migration. The Sudoku Makefile has no custom transform and needs no setting change.
+For `inputs/easy1.transcript`, the default produces `inputs/easy1.input`; `@TRANSCRIPT@.data` produces `inputs/easy1.transcript.data`. This preserves directories and spaces without a path-normalization step. The transformed path need not exist: stepper only substitutes it into argv. Custom sed programs must be expressed in the template syntax.
 
 
 Phase machine and pipe handling
@@ -95,7 +93,7 @@ Phase boundaries describe observation, not proof of the student's read ordering.
 
 
 Timing, signals, and cleanup
----------------------------
+----------------------------
 
 Use monotonic `Instant` values. Reset the inactivity deadline only when a complete expected output record matches or a complete input record is delivered. Arbitrary arriving bytes, partial writes, child exit, and EOF do not reset it. Derive each `poll` timeout from the remaining duration, rounding upward to milliseconds and rechecking the monotonic deadline after wakeup. Timeout diagnostic priority remains stdout, stderr, input delivery, then termination.
 
@@ -126,50 +124,11 @@ The shell can emit invalid XML for invalid UTF-8 bytes or XML-forbidden Unicode 
 Create the report temporary file with exclusive creation and mode 0600 in the report directory, write and close it successfully, then rename to `test_detail.xml`. Remove the temporary file on failure/interruption. Same-directory rename is the publication boundary; crash durability beyond existing behavior does not require fsync. Report-writing failures are runner errors, not student failures.
 
 
-Files and interfaces
---------------------
-
-The top-level `stepper/` directory is the permanent source for one Cargo package containing a reusable Rust library and a thin standalone binary. It belongs to the repository workspace, shares its dependency versions, Cargo.lock, release cache, and formatting rules, and has no build script.
-
-| File                | Main interface and responsibility                                                                 |
-|---------------------|---------------------------------------------------------------------------------------------------|
-| `src/lib.rs`        | Public mode entry points and invocation-name check; private CLI/configuration/orchestration.         |
-| `src/main.rs`       | `main() -> ExitCode`, delegating to `stepper::main()`.                                               |
-| `src/transcript.rs` | `Transcript::parse(bytes: Vec<u8>) -> Result<Transcript, String>`; validation and phase construction. |
-| `src/runner.rs`     | `run_case(config, transcript, argv, signals, out) -> Result<CaseResult, Error>`; child and phase loop. |
-| `src/sys.rs`        | Nonblocking descriptor setup, polling, signal wakeups, process-tree cleanup; localized unsafe code. |
-| `src/feedback.rs`   | Byte rendering, ordered live feedback, context selection, diagnostic text.                          |
-| `src/report.rs`     | `Report::case`, `Report::publish`, byte escaping, fixed XML serialization, temporary-file guard.      |
-
-`run_case` returns `Result<CaseResult, Error>` so runner infrastructure failures are distinguished from an ordinary failed test. Configuration and the small input template parser live beside orchestration. Rendering accepts byte slices and explicit stream/style arguments; tests can target an in-memory writer without a terminal.
-
-Deployment builds
------------------
-
-`make -C stepper` and `make -C stepper build` publish `dist/stepper.linux_amd64` and `dist/stepper.linux_riscv64` in both the component directory and the repository's `mnt/server/`. The root `make build` includes both. Cargo tracks source, dependency, and compiler setting changes on every invocation; publication preserves output timestamps when bytes are unchanged. `amd64` and `riscv64` select individual artifacts. Builds require cargo-zigbuild, Zig, and Rust standard libraries for `x86_64-unknown-linux-musl` and `riscv64gc-unknown-linux-musl`.
-
-The workspace's explicit `standalone-linux` release profile uses size optimization (`z`), whole-program LTO, one codegen unit, and stripped symbols. Standalone panics abort to omit unwind machinery; ordinary errors and interruption still return through ownership guards. These settings are selected only by standalone deployment builds. Grind embeds the library under its existing build profiles and rules; the runner dispatch occurs before Tokio or client configuration. Original invocation basename `stepper`, including a symlink, selects the runner; other names select grind.
-
-The amd64 artifact explicitly links the C runtime statically and has no interpreter or shared-library dependencies. The RISC-V artifact explicitly disables `crt-static` and passes `-dynamic` to Zig: disabling Rust's flag alone still produces a static Zig/musl executable. The dynamic runner uses `/lib/ld-musl-riscv64.so.1` and requires only musl (`libc.so`), already supplied by both Alpine guests, with no additional runtime packages. On Rust 1.99.1/Zig 0.16.0, matching abort-profile RISC-V builds measured 378,944 bytes dynamic versus 394,976 bytes static. The dynamic choice saves 16,032 guest bytes. Inspect artifacts again when changing toolchains or profiles.
-
-The container Makefile copies the published amd64 runner from `mnt/server/` into the c, prolog, and riscv build contexts when it is newer; it does not build the runner. All three Dockerfiles install it as `/usr/local/bin/stepper`. The cinout, prologinout, and riscv problem types invoke stepper from PATH and tell students to run `grind upgrade` when it is missing; their canonical file sets do not include `lib/stepper`. Both exam guest images depend on the published RISC-V runner in `mnt/server/` and copy it to `/usr/local/bin/stepper` with mode `755` during fakeroot staging; the VM build does not build the runner. Rebuilding an unchanged runner preserves published timestamps so containers and guests remain up to date.
-
-`mostlyclean` removes shared Cargo intermediates while preserving native grind/server executables and published standalone runners. `clean` also removes the stepper dist directory and its published runners in `mnt/server/`. Configuration, databases, and already deployed container/guest assets are outside stepper cleanup.
-
-
-Validation
-----------
-
-1. Run `make -C stepper check` for workspace formatting and release Clippy across all targets, then `make -C stepper test-only` for library, process, and embedding tests. Select tests with `TEST_ARGS`. The downstream-consumer fixture builds in release mode, offline, with cached artifacts under the repository `target/embedding-check` directory.
-2. Run `STEPPER_RUNNER="$PWD/stepper/dist/stepper.linux_amd64" sh stepper/tests/stepper.sh "$PWD/stepper/tests/run-binary.sh"` from the repository root for the original 31-case process suite. The adapter discards the reference script argument and directly executes the runner. `sh stepper/tests/stepper.sh sh` selects the vendored shell reference.
-3. Inspect deployment ELF machine types, interpreters, and shared-library requirements. Execute the amd64 artifact on Alpine and the RISC-V artifact in an exam guest. Validate the grind executable through a symlink named stepper as well as its ordinary version command.
-
-Tests cover byte-exact output, simultaneous streams, input phases, blocking child descriptors, partial-output timeouts, inherited pipes, literal arguments, report publication, executable launch failures, and descendant signal cleanup. XML tests cover invalid UTF-8, forbidden Unicode, controls, markup, arguments, and filenames. The embedding fixture checks repeated calls, symlink dispatch, restored umask and signals, and returned statuses after success, failure, invalid settings, and interruption. The shell reference is test data and may remain after the production shell runner is removed.
-
-
 Transcript credit
 -----------------
 
 Each transcript remains one equally weighted JUnit testcase. A failed transcript earns partial credit only for its completed prefix of nonempty output blocks following contiguous input lines. Each block combines stdout and stderr and has equal weight. Initial output still gates input delivery but earns no points. Extra output or a crash after a complete nonfinal block preserves that block. Failure always forfeits the final nonempty block, including on timeout or unsuccessful exit. Zero or one gradeable block therefore gives all-or-nothing scoring.
 
 Stepper writes an optional fractional `credit` attribute only for partial scores. Feedback, test counts and exit status still describe whole cases.
+
+The [release workflow](delivery.md) supplies the standalone runners. Grind also embeds this library for invocation through a stepper symlink.

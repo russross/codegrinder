@@ -1,8 +1,5 @@
-Web client semantics
-====================
-
-The web client combines server-backed assignment editing with local JavaScript/Python execution and standalone embedded workspaces. This document defines operation flows and invariants across those modes. [Server semantics](../../server/NOTES.md) own authorization and persistence; [VM client semantics](../vm/NOTES.md) describe the separate VM client. The wire contract is [codegrinder.proto](../../protocol/codegrinder.proto).
-
+Web assignments and standalone workspaces
+=========================================
 
 Workspace identity and ownership
 --------------------------------
@@ -19,11 +16,11 @@ Page startup and authentication
 
 1. Register the release-versioned runtime service worker with cache bypass and wait for that exact worker to control the page. Registration/controller failure is logged and page startup continues; local input capability still depends on the service worker.
 2. Load and validate `local-runtimes.json`, mapping problem types to supported runtime names. An unknown mapping cannot silently choose another language.
-3. If the URL supplies `token`, exchange it through `Hello`, require an authenticated identity/session, store the raw session key in tab-scoped `sessionStorage`, and remove the one-time token from the URL. Otherwise validate a stored key with an empty-token `Hello`.
+3. If the URL supplies `token`, exchange it through `Hello`, require an authenticated identity/session, store the raw session key in origin-scoped `localStorage` under `codegrinderSessionKey` when persistent storage is available, and remove the one-time token from the URL. Otherwise validate a stored key with an empty-token `Hello`.
 4. Send authenticated TA calls with `authorization: Bearer SESSION_KEY`. An empty session key in a restoring `Hello` response retains the stored key. Failed restoration clears authentication. Login can also accept a pasted token through the login prompt; logout clears local session state.
 5. If `assignment` is present, require authentication and load that assignment. Startup failure clears the local session and reports the error; assignment launch mode shows Run unavailable rather than presenting an unrelated standalone runtime as ready.
 
-The TA and server-coordinated execution transport are same-origin. Execution uses authenticated `RunAssignmentAction` with a 120-second timeout; ordinary TA calls use a ten-second timeout. Browser possession of a session or assignment URL never bypasses server access checks. Clearing tab storage/logout does not itself revoke a database session.
+The TA and server-coordinated execution transport are same-origin. Execution uses authenticated `RunAssignmentAction` with a 120-second timeout; ordinary TA calls use a ten-second timeout. Browser possession of a session or assignment URL never bypasses server access checks. Clearing local storage or logging out does not itself revoke a database session.
 
 
 Assignment and problem selection
@@ -91,22 +88,16 @@ The service worker handles only its scoped POST input-channel routes; it is not 
 Standalone and embedded workspaces
 ----------------------------------
 
-Without a selected server assignment, local workspaces can be edited and run without login. Embedded data encodes a validated directory tree of text files; reject malformed nodes and invalid paths before loading. `problemType` selects a configured runtime, with the defined legacy default when omitted. Generated embeds preserve the runtime choice rather than guessing a different language when reopened.
+Without a selected server assignment, local workspaces can be edited and run without login. Embedded data encodes a validated directory tree of text files; reject malformed nodes and invalid paths before loading. `problemType` selects a configured runtime, defaulting to `python3unittest` when omitted. Generated embeds preserve the runtime choice rather than guessing a different language when reopened.
 
 The `dummy` presentation hides editing/navigation controls and presents a compact run interface. If it has no files, supply the appropriate default main-file editor state for its configured language. Standalone tab saves flush local buffers; they are not assignment commits. Embedded snapshots carry source text, not TA credentials or grading authority.
 
 
-Publication and audit boundaries
---------------------------------
+Local runtime compatibility
+---------------------------
 
-Build with `make -C legacyweb`; sources are synchronized into `build/legacyweb/`, where Bun installs locked dependencies, system protoc generates protobuf-ts bindings using the Bun-driven plugin, and Bun runs TypeScript checks and webpack. Publication copies only static files, bundles, and workers to `mnt/web/`, served at `/web/`. Source files and dependencies remain outside the deployment tree. Generated browser bundles, workers, and emitted assets are ignored by Git and must be built before serving or deploying a fresh checkout. Versioned URLs must keep page modules, runtime adapters, workers, and service-worker selection consistent. Runtime configuration and generated/deployed scripts are required alongside the page; no server request can compensate for missing browser assets.
+The runtime mapping in [local-runtimes.json](../legacyweb/local-runtimes.json) selects JavaScript for javascriptunittest and Python for python3unittest. Standard Python runs in Pyodide. Discover packages in every requirements.txt by basename, skipping blank and comment lines and deduplicating package names. SQL workspaces add pandas. Load requested SQLite support, stage bytes, and run bin/setup.py when present, including after worker replacement. Selected SQL files and SQL console lines use bin/data.db. Runtime-generated files can persist across runs. An exact import turtle substring in a selected source file selects Skulpt with line input and interruptible execution. Matplotlib show() emits a PNG.
 
-`make -C legacyweb check`, `test`, and `test-browser` cover types, behavior, and live browser integration respectively. Audit token removal/restoration, wrong assignment/problem responses, path ownership, newer edits during a save, failed outgoing persistence, reset without implicit save, stream errors/missing completion results or graded commits, local-vs-server Test selection, stale runtime loads, and blocked/closed stdin channels. Browser validation uses a disposable Chrome profile and closes its test processes.
+JavaScript loads workspace modules through CommonJS module, exports and require bindings. The worker translates console output and reads terminal lines through readline or prompt. A Python unittest workspace runs local unittest discovery. JavaScript uses its server test action. The page loads only the runtime needed by the selected type.
 
-Implementation trace points are [codeGrinder.ts](scripts/codeGrinder.ts), [app.ts](scripts/app.ts), [protocol.ts](scripts/protocol.ts), [workspaceRevision.ts](scripts/workspaceRevision.ts), [localRuntime.ts](scripts/localRuntime.ts), and [sw.ts](sw.ts). `mostlyclean` removes `build/legacyweb/` and preserves deployed scripts/assets; `clean` also removes `mnt/web/`. Neither target is a workspace-data reset.
-
-
-Portable build and browser checks
----------------------------------
-
-`make` stages source into `build/legacyweb`, installs the locked `bun.lock` dependencies with Bun, generates TypeScript bindings using system protoc and the Bun-driven plugin, checks types, runs webpack under Bun, and publishes the resulting files into live `mnt/web`. Bun runs unit and browser tests. Build identity includes `bun.lock`; Node and npm are not build prerequisites. Browser smoke tests discover installed Chrome/Chromium on PATH or use `CODEGRINDER_CHROMIUM`, and puppeteer-core drives that executable without downloading a browser.
+Ordinary Python and JavaScript run in dedicated classic workers. Validate structured-clone messages and pass workspace bytes as plain path-to-Uint8Array records. Blocking input uses synchronous XHR in the worker, served by the release-matched service worker at `/web/sw.js` under its `/web/worker-input/` scope. Serve page and worker code in a secure context with same-origin opener and require-corp embedder policies. Flush pending output before completion. Stop closes the input channel even when execution is blocked on a read. Turtle uses the page-owned canvas. Dummy embeds carry the file tree and problem type and do not initialize the TA client.

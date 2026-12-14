@@ -1,11 +1,7 @@
-VM client semantics
-=====================
+VM workspace and editing
+========================
 
-This document defines the VM client's operation flows, ownership rules, persistence boundaries, and VM lifecycle invariants. The [server semantics](../server/NOTES.md) define authoritative access, sequencing, and grading. The [web client](../legacyweb/NOTES.md) has separate reset, save, and local-execution behavior. [UI.md](UI.md) supplies presentation details and [BUILD.md](BUILD.md) supplies build/check procedures.
-
-The protocol is defined in [codegrinder.proto](../protocol/codegrinder.proto). The browser uses the generated protobuf-ts field names.
-
-The one-time login token is used only by `Hello`. The returned raw session key is stored in tab-scoped session storage, and the token is removed from the URL. All later requests, including `RunAssignmentAction`, carry the session key as `authorization: Bearer SESSION_KEY` metadata to the same-origin server.
+Canvas testing-center and attended quiz launches share the same interface at /client/. The [admission policy](quiz.md) controls session scope. The browser keeps a separate editable workspace for each problem and submits official student files to the TA. See [guest lifecycle](vm-lifecycle.md) for the boundary between these files and disposable VM state.
 
 
 Initial assignment load
@@ -63,7 +59,7 @@ The deadline controls when a save is requested. Network latency and an operation
 
 1.  If the requested problem's current revision is already saved, do nothing.
 
-2.  Refresh the current step through `GetWorkspace`. Replace `systemOwnedFiles`; refresh the official student path set while retaining locally modified bytes for paths still owned by the student. Do not rebuild the live 9p tree during this same-step refresh.
+2.  Refresh the current step through `GetWorkspace`. Replace `systemOwnedFiles`; refresh the official student path set while retaining locally modified bytes for paths still owned by the student. Repopulate the live 9p tree only when the resulting official file set changes.
 
 3.  Build a `Commit` containing only `studentOwnedFiles`, with an empty action and note `exam interface: save`.
 
@@ -88,30 +84,6 @@ The entire server-coordinated action occupies the same queue as ordinary saves. 
 5.  A saved result passes when its commit has `report_card.passed` and score `1.0`. Fetch the next in-scope step with `GetWorkspace`, replace both owned maps, clear and repopulate the 9p tree, and select Instructions. Preserve VM power and disk overlays when the problem type stays the same; a type change force-halts and discards disk overlays. A halted VM waits for a user action to boot, except when instructions are absent and VM becomes the default tab. Mark the problem complete on its last in-scope step without resetting or rebooting the VM. Failed grades likewise leave power state unchanged. When the saved completion has `locked_for_lms`, finish output with the notice that the grade was not posted because the assignment is locked.
 
 
-Problem switching
------------------
-
-Selections are serialized and carry a generation check. Flush the editor, disable editing and input, select Instructions. Force halt only when changing problem types. Capture and save the outgoing official student revision before replacing files. A failed outgoing save leaves the outgoing workspace available for retry. Superseded selections do not replace the visible problem.
-
-Same-type selections reuse the runtime and preserve power, terminal state, and disk overlays while clearing/rebuilding 9p from the incoming canonical system and current student maps. Type changes cold-reset and discard disk overlays; different images destroy the old runtime and prepare new VM-owned shares. Select Instructions after replacement. A halted VM remains ready without booting; missing instructions select VM and trigger boot. Step advancement uses the same type-dependent preparation. Problems without a configured image use a synchronous exam file adapter.
-
-
-VM boot and reboot
-------------------
-
-Selecting the VM tab boots a ready VM. Selecting the tab while the VM is loading, stopping, or running leaves the active VM intact. A repeated Reboot VM click during shutdown provides forced recovery. Selecting either terminal tab focuses that terminal. VM input, boot, and reboot explicitly flush the editor into the local filesystem before proceeding; they do not wait for TA persistence.
-
-First selection loads the release-versioned riscbox adapter and matching WASM. The VM session prepares the configured HTTP-backed disk and named `workspace` share without booting. Same-type selections retain disk writes; type changes discard them. The guest terminal is connected through its virtio console.
-
-Terminal input is UTF-8 encoded and copied into a queue. Each browser task offers at most 1024 bytes through `consoleInput` and retains bytes that the guest FIFO did not accept. Reset and teardown clear queued input and invalidate input waiting for editor writes. Console output is passed to xterm. Changes to its row or column count call `consoleResize`. The VM cursor blinks; grade output hides its cursor. Reset clears the screen, scrollback, and selection by replacing the parser and renderer, which retires queued old output. Orderly reboot also replaces the parser and renderer, clearing terminal history, selection, and modes before new boot output.
-
-Reboot VM flushes the editor and requests orderly guest reboot. The button stays enabled and changes its label to Reset VM while terminal input is blocked. Boot VM, Reboot VM, and Reset VM use the same fixed width. Editing, saves, and 9p synchronization continue. Clicking again before a runtime halt/restart notification invokes forced reset without flushing editor text. After that notification, clicks resume normal Boot/Reboot behavior. A halted VM boots its retained state.
-
-Second-click reset is emergency recovery: force halt outside the selection queue, retire stalled selections and pending input, cold-reset the machine, discard all disk overlays, clear 9p, rebuild it from current official maps, and boot it. It preserves the dirty editor buffer and submission state. It does not flush editor text, restore originals, or send a Reset/save RPC. There is no separate Reset VM button. Boot/Reboot is disabled while loading/resetting. CodeGrinder's file Reset is independent.
-
-The image lookup maps `riscv` to the RISC-V image and `cinout` to the C image. `cunittest` has no configured image. Problems without a configured image do not show the VM tab.
-
-
 File Reset
 ----------
 
@@ -133,7 +105,7 @@ Instructions, editor, action output, and VM terminal share a private in-memory t
 
 System clipboard events carry `[redacted]` when the private buffer contains text and empty text otherwise. Clipboard API marker writes require a focused document and active user interaction; failures do not interrupt editing. The private buffer survives problem/focus changes but disappears on reload. This behavior is an application interaction policy, not a server authorization boundary.
 
-Intercept native clipboard events before terminal handlers, block middle-button paste and HTML drag/drop, and preserve guest interrupt semantics for Ctrl+C when no selected text is copied. Private terminal paste honors bracketed-paste mode and removes embedded escape characters from a bracketed payload. Grade output accepts no terminal input. VM input remains subject to editor flush, action locking, and runtime-generation checks.
+Intercept native clipboard events before terminal handlers, block middle-button paste and HTML drag/drop, and preserve guest interrupt semantics for Ctrl+C when no selected text is copied. The VM accepts Ctrl+Shift+C/V and preserves Ctrl+C as a guest interrupt when no text is selected. Standard Ctrl/Cmd and Insert-based clipboard shortcuts operate on the private buffer. Native copy and cut events replace outgoing text with the marker. Focus and visibility changes also attempt marker writes subject to browser interaction requirements. Private terminal paste honors bracketed-paste mode and removes embedded escape characters from a bracketed payload. Grade output accepts no terminal input. VM input remains subject to editor flush, action locking, and runtime-generation checks.
 
 
 Failure and completion boundaries
@@ -152,51 +124,19 @@ Ordinary RPCs send a ten-second gRPC deadline; action streams send a 120-second 
 Tab-scoped session storage retains only the client authentication key, not a durable journal of all unsaved editor/guest state. Closing or reloading the tab can lose edits that have not reached the TA; it does not revoke the database session. Guest disk overlays and guest-only paths are disposable and never a substitute for the official student map.
 
 
-Asset publication and runtime assumptions
-----------------------------------------
-
-`client/` owns application source and `vms/` owns common guest files, image overlays, release version files, and image preparation tools. `make -C client` synchronizes source into `build/client/`, installs dependencies from `bun.lock` with Bun there, generates protocol bindings there, and invokes the staged build. The synchronization inventory removes deleted source inputs without removing generated outputs. `make -C vms` similarly stages source into `build/vms/`. Neither source directory contains generated files.
-
-VM preparation shares the versions pinned in `vms/alpine.version`, `riscbox.version`, and `risclet.version`. Original downloads and the extracted Riscbox release are cached in `build/downloads/`; deleting this directory is safe. Alpine is unpacked directly into image staging trees. Risclet is distributed as a standalone executable. Riscbox supplies matching public declarations, JavaScript/WASM, firmware, kernel, and the disk splitter. Its compressed assets are expanded alongside originals for fallback serving.
-
-Preparation overlays common `guest/` files with `c/` or `riscv/`, installs the local RISC-V Stepper binary built through its own Makefile, boots QEMU to install packages, and creates writable ext4 images without a host mount or journal. The C image is 16 MiB and provides TCC, make, tzdata, headers, startup objects, and shared libc. Preparation removes static libc to fit. The RISC-V image is 12 MiB and supplies make, tzdata, and Risclet. Both images are split into 2 MiB blocks. Both use America/Denver and the `workspace` host share with guest tag `shared`. Image logs, initramfs files, ext4 images, inventories, and split manifests stay in `build/vms/build/`.
-
-Publication writes only deployment assets to `mnt/client/` and `mnt/vms/`. After client publication completes, a separate Make pass updates Brotli siblings for `app.js`, `index.html`, and `style.css` using the published source timestamps; missing variants are recreated. The app page links stable `app.js`, `style.css`, and `favicon.svg`; lazy chunks retain content names. VM runtime files publish directly under `mnt/vms/riscbox-HASH/`. Stable `c.cfg` and `riscv.cfg` reference sibling content-hashed drive directories and the matching runtime payload. Caddy sets a one-week immutable cache policy for content-named assets and no explicit cache policy for the stable files. Configurations are fetched with Riscbox's no-cache policy.
-
-The client publication inventory resides beside its deployed page and records the current UI, configurations, drives, and runtime directory. Ordinary builds retain older immutable assets. `mostlyclean` prunes assets outside the published inventory, preserves that inventory, and removes staged source/dependency/build caches. `clean` removes the component's deployment tree as well. Raw downloads remain reusable. A tree with an entry page but no publication inventory must be rebuilt before pruning. Server data and configuration are never cleanup targets.
-
-The browser requires same-origin authenticated gRPC-Web access for bookkeeping and execution. Local VM dependencies do not change authorization or file ownership. Client builds and checks consume the existing VM asset manifest and Riscbox declarations without invoking VM preparation. Run `make -C vms` (root `make vms` or `make vm`) explicitly to prepare both images and the client asset manifest. For a single image and its configuration, use `make -C vms c` or `make -C vms riscv`. Each image rebuilds when the local RISC-V Stepper binary changes. After preparing the aggregate manifest, run `make -C client` (root `make client`) to rebuild the UI. VM builds recover deleted outputs through generated Make inventories.
-
-
-Audit boundaries
-----------------
-
-Preserve behavior checks for session restore/token removal; owned versus guest-only paths and hard-link/rename notifications; editor/guest changes during in-flight persistence; stale queued saves after step replacement; retry deadlines; outgoing-save failure during selection; explicit action completion, stream errors, saved grade progression and slice boundaries, and server lock decisions; selected-file reset with concurrent edits; action locking without VM reboot; and second-click emergency reset retaining dirty editor state.
-
-Use real runtime/guest checks for VM lifecycle, share population, input backpressure, disk-overlay disposal, and same-image/different-image switching. Use browser checks for clipboard interception, read-only editing, terminal reset/history, and instructions/default-tab boot behavior. Pixel/renderer checks belong to the widget suite rather than duplicating full-page RPC tests.
-
-Trace operations through [index.ts](index.ts), [saving.ts](saving.ts), [problem-workspace.ts](problem-workspace.ts), [editor-session.ts](editor-session.ts), and [vm-session.ts](vm-session.ts); filenames are trace points, not a required future decomposition. Run the affected Make targets described in [BUILD.md](BUILD.md), with disposable Chrome profiles and test browsers closed afterward.
-
-
 Quiz entry into the VM client
 -----------------------------
 
-The VM client is shared by the existing `/exam/` LTI workflow and the attended `/quiz/` connector. Server admission is described in [server notes](../server/NOTES.md#attended-respondus-quiz-entry). The client is stored under `client` and served at `/client/`.
+The VM client is shared by the existing `/exam/` LTI workflow and the attended `/quiz/` connector. Server admission is described in [attended quiz admission](quiz.md). The client is stored under `client` and served at `/client/`.
 
 A successful connector handoff opens `/client/?assignment=...#quiz=...`. `quiz-entry.ts` immediately removes the fragment, places its raw bearer key into the existing tab-scoped session storage, and renders the supplied student/course/assignment identity using text nodes in a modal dialog. Continue is required; Escape does not dismiss it. Assignment authentication and workspace requests begin after confirmation. Ordinary `/client/` entry and reload have no fragment and use their existing login-token/session restoration path. All grading, saving, and VM behavior stays shared. Session scope, exact station-IP checks, expiry, and revocation are enforced by the server rather than by the dialog or client URL.
 
-Run the focused browser check with `bun test ./tests/quiz-entry.test.mjs` from this directory. It uses Chromium with a disposable profile and covers credential removal, tab storage, safe identity rendering, required confirmation, ordinary reload, and invalid handoffs.
 
-Riscbox releases use semantic versions starting with the pinned GitHub 0.9.0 archive. The VM build expands the archive's Brotli assets alongside their compressed originals and publishes its content-hashed asset directory inside the versioned runtime directory. Configuration, JavaScript, and WASM URLs include that hash. Preparation boots use the same expanded firmware and kernel. The release splitter runs with explicit `uv run --script` (Python 3.13+), since BusyBox env does not support its upstream shebang and emits compressed disk siblings when Brotli is available. Caddy's existing `file_server precompressed br` serves those siblings while original files remain available as fallbacks.
+Controls and presentation
+-------------------------
 
+Problem buttons use the problem notes. The selected problem determines the files, editor, instructions, action buttons and terminals. Save is available for dirty student work. Reset opens a dialog focused on Cancel. Sort actions by name and capitalize their labels. The power control sits at the right of the action bar.
 
-Portable development tools
---------------------------
+Three resizable panes initially allocate 10%, 45% and 45% to the file tree, editor and information panel. Omit the doc directory from the visible tree. Within each directory, sort student-owned entries (including directories containing them) first, files before directories within each group, then by name. File buttons support keyboard selection and distinguish the current editor path. Initially select a student file when available.
 
-Browser build tools and tests run under Bun on Debian and Alpine. Dependency installation uses `bun install --frozen-lockfile` in the staged tree; webpack and TypeScript run with `bun run --bun` so package Node shebangs do not require Node. System protoc invokes the TypeScript generator through `protoc-gen-ts.sh`. The webpack bundle format and publication workflow remain unchanged.
-
-Browser checks discover Chromium or Chrome on PATH, or accept an executable path in `CODEGRINDER_CHROMIUM`. Semantic terminal-message assertions ignore soft-wrap whitespace; separate rendering checks cover clear screens and grid geometry. They use disposable profiles and close browser processes. The full exam test uses puppeteer-core with the installed browser and needs no chromedriver or downloaded browser. DISPLAY selects headed operation; otherwise checks use headless operation.
-
-Keep package dependencies, SDK links and VM staging local. Only published files go through the SSHFS automount at `mnt/`.
-
-Image preparation sets `FAKEROOTDONTTRYCHOWN=1` to simulate ownership without real host chown calls. Archive extraction preserves modes and bytes but uses extraction-time timestamps, avoiding unsupported symlink timestamp updates on SSHFS.
+The editor hides one trailing LF on load and serializes a nonempty edited buffer with a final LF. Tab inserts spaces to the next four-column tab stop. CodeMirror highlights C headers and source, the Risclet assembly dialect, Markdown, Python and Makefiles. Unrecognized files use plain text. Instructions default to the canonical doc/doc.md and its referenced images. When instructions are absent and a guest is available, select and boot the VM. Output selects the read-only terminal. Keep the two xterm parsers separate, with 1,000 lines of scrollback each. Grade output has a light background and hidden cursor. VM output has a dark background and blinking cursor. Resize to the pane, preserve box drawing at fractional scale, and fall back to the DOM renderer when WebGL is unavailable. Consume guest OSC 52 without touching the system clipboard.

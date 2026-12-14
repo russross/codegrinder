@@ -85,7 +85,7 @@ From the repository root:
     make -C stepper check
     make -C stepper test-only
 
-See [tests/README.md](tests/README.md) for process regression tests. [NOTES.md](NOTES.md) specifies the execution flow and compatibility invariants.
+See [tests/README.md](tests/README.md) for process regression tests. [Transcript execution and feedback](../spec/transcripts.md) specifies the execution flow and compatibility invariants.
 
 `make -C stepper build` produces both standalone deployment binaries. `amd64` and `riscv64` select one architecture. Builds use the shared Cargo.lock and target cache, cargo-zigbuild, Zig, and the installed Rust standard libraries for `x86_64-unknown-linux-musl` and `riscv64gc-unknown-linux-musl`.
 
