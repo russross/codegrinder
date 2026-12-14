@@ -12,6 +12,8 @@ An assignment key is `(user_id, course_id, problem_set_id)`. `.grind` records th
 
 Normal help exposes `version`, `upgrade`, `login`, `list`, `sync`, `grade`, `action`, and `reset`. Cached roles additionally expose instructor `student`, author `create`/`type`, instructor-or-author `solve`/`problem`, and admin commands including `problemtype`. Hidden commands remain invokable by name. Hidden `--api` and `--api-dump` affect traffic reporting, not semantics. The server enforces permission on every protected operation.
 
+The hidden `grind get` command reports that it has been replaced and directs users to run `grind sync`. It does not connect to the server or perform a sync, and exits unsuccessfully.
+
 Normalize workspace paths before filesystem access. Server paths must resolve to relative files in the target workspace, and the server independently validates submitted paths. Binary contents remain bytes; text diagnostics must not rewrite contents.
 
 
@@ -38,7 +40,7 @@ The updater requests Brotli only if curl advertises support. Otherwise downloads
 ------------
 
 *   `grind list [-a|--all] [-v|--verbose]` calls `ListAssignments` without search terms or student context. Hide full scores by default and include them with `-a`. Distinguish an empty list needing a Canvas launch from all assignments being complete.
-*   Group by course with an underlined course name and home-abbreviated course path. Align integer completion, local due date, problem set directory and Canvas title. Sort by ascending due time, undated last, using problem set ID for ties and undated entries. Preserve prerequisite notices.
+*   Group by course with an underlined course name and home-abbreviated course path. Align integer completion, local due date, problem set directory and Canvas title across all displayed courses. Sort by ascending due time, undated last, using problem set ID for ties and undated entries. Preserve prerequisite notices.
 *   With `-v`, fetch `GetAssignment` only for displayed rows. Show available local dates on one indented, comma-separated line in order of Due at, Opens/Opened at, Closes/Closed at. Use past tense at or after each boundary. Append elapsed days late to a past due date only for incomplete assignments, rounding partial 24-hour days up. Omit the line if no dates exist. Show each problem’s percentage, step within the assignment scope, subdirectory (`.` for a singleton) and current step note.
 *   The server controls visibility, availability, scores and dates. IP restrictions may hide assignments from students. Course instructors see all assignments in their courses.
 

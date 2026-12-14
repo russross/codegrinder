@@ -40,12 +40,11 @@ pub async fn command_list(all: bool, verbose: bool, trace: ApiTrace) -> Result<(
     }
     let zone = local_time_zone();
     let now = SystemTime::now();
+    let width = rows.iter().map(|(key, _)| key.problem_set_id.chars().count()).max().unwrap_or(0);
     for (index, course) in rows.chunk_by(|a, b| a.0.course_id == b.0.course_id).enumerate() {
         if index > 0 {
             println!();
         }
-        let width =
-            course.iter().map(|(key, _)| key.problem_set_id.chars().count()).max().unwrap_or(0);
         let name = &course[0].1.course_name;
         let path = abbreviate_home(&session.config.workspace_root.join(course_directory(name)));
         let header = format!("{name}  {path}");

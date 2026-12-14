@@ -74,6 +74,8 @@ enum Command {
         #[arg(short, long, help = "also report unchanged and skipped assignments")]
         verbose: bool,
     },
+    #[command(hide = true)]
+    Get,
     #[command(about = "submit your work for grading")]
     Grade(ExtraArgs),
     #[command(about = "run an action on the server")]
@@ -292,6 +294,9 @@ async fn dispatch(cli: Cli, roles: Roles) -> Result<()> {
         Some(Command::Login(args)) => author::command_login(args.login_args, trace).await,
         Some(Command::List { all, verbose }) => assignment::command_list(all, verbose, trace).await,
         Some(Command::Sync { all, verbose }) => assignment::command_sync(all, verbose, trace).await,
+        Some(Command::Get) => {
+            Err(CliError::Message("grind get has been replaced; run grind sync instead".to_owned()))
+        }
         Some(Command::Grade(args)) => student::command_grade(args.extra, trace).await,
         Some(Command::Action(args)) => student::command_action(args.action_args, trace).await,
         Some(Command::Reset(args)) => student::command_reset(args.reset_args, trace).await,
