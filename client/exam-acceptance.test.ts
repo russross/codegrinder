@@ -4,7 +4,7 @@ import { riscletLanguage } from "./risclet";
 import { TerminalView } from "./terminal";
 import type { Riscbox } from "@riscbox/runtime";
 import {
-    Commit, CommitSaveStatus, EventMessage, GetAssignmentResponse, GetWorkspaceRequest, GetWorkspaceResponse,
+    GradeResult, CommitSaveStatus, EventMessage, GetAssignmentResponse, GetWorkspaceRequest, GetWorkspaceResponse,
     HelloResponse, RunAssignmentActionRequest, RunAssignmentActionResponse,
     SaveWorkspaceCommitRequest, SaveWorkspaceCommitResponse,
 } from "./codegrinder";
@@ -133,7 +133,7 @@ export async function runExamAcceptance(): Promise<string[]> {
                 const request = GetWorkspaceRequest.fromBinary(payload);
                 return reply(GetWorkspaceResponse.toBinary(GetWorkspaceResponse.create({ assignment: key,
                     problemId: request.problemId, problemType: request.problemId === "plain" ? "python" : "riscv",
-                    stepNumber: request.problemId === "first" ? (request.stepNumber === "0" ? currentStep : request.stepNumber) : "1",
+                    stepNumber: request.problemId === "first" ? (request.stepNumber ?? currentStep) : "1",
                     firstStepNumber: "1", lastStepNumber: request.problemId === "first" ? "2" : "1", actions: ["grade", "write"],
                     systemOwnedFiles: request.problemId === "second" ? { "system.txt": encoder.encode("system\n") }
                         : { "system.txt": encoder.encode("system\n"), "doc/doc.md": encoder.encode("# Instructions\n") },
@@ -142,9 +142,8 @@ export async function runExamAcceptance(): Promise<string[]> {
                 })));
             }
             case "SaveWorkspaceCommit": {
-                const commit = SaveWorkspaceCommitRequest.fromBinary(payload).commit;
-                check(commit !== undefined && Object.keys(commit.files).join() === "main.s", "Save included unofficial files");
-                if (commit === undefined) throw new Error("Missing commit");
+                const commit = SaveWorkspaceCommitRequest.fromBinary(payload);
+                check(Object.keys(commit.files).join() === "main.s", "Save included unofficial files");
                 if (blockSave) { blockSave = false; await new Promise<void>(resolve => { release = resolve; }); }
                 if (failSave) return reply(new Uint8Array(), 14);
                 saved.set(commit.problemId, decoder.decode(commit.files["main.s"]));
@@ -157,7 +156,7 @@ export async function runExamAcceptance(): Promise<string[]> {
                     && action.note === `exam interface: ${action.action}`, "Action lost assignment context or note");
                 check(request.headers.get("grpc-timeout") === "120000m", "Action lost its execution deadline");
                 if (actionSaveStatus === CommitSaveStatus.SAVED) saved.set(action.problemId, decoder.decode(action.files["main.s"]));
-                const commit = Commit.create({ ...action, score: gradePassed ? 1 : 0,
+                const commit = GradeResult.create({ score: gradePassed ? 1 : 0,
                     reportCard: { passed: gradePassed },
                     transcript: [EventMessage.create({ event: "stdout", streamData: encoder.encode("grade diagnostics\n") })],
                     files: { "main.s": encoder.encode("graded output\n"), "unofficial": encoder.encode("excluded") },

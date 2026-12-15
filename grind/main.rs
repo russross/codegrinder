@@ -85,7 +85,15 @@ enum Command {
     #[command(about = "create a new problem/problem set (authors only)")]
     Create(CreateArgs),
     #[command(about = "download a student assignment (instructors only)")]
-    Student(SearchArgs),
+    Student {
+        #[arg(
+            short,
+            long,
+            help = "show problem scores and saved steps with creation and update times"
+        )]
+        verbose: bool,
+        search: Vec<String>,
+    },
     #[command(about = "write solution files for the current problem step")]
     Solve(ExtraArgs),
     #[command(about = "find a problem set URL")]
@@ -303,7 +311,9 @@ async fn dispatch(cli: Cli, roles: Roles) -> Result<()> {
         Some(Command::Create(args)) => {
             author::command_create(args.create_args, args.update, args.action, trace).await
         }
-        Some(Command::Student(args)) => author::command_student(args.search, trace).await,
+        Some(Command::Student { search, verbose }) => {
+            author::command_student(search, verbose, trace).await
+        }
         Some(Command::Solve(args)) => author::command_solve(args.extra, trace).await,
         Some(Command::Problem(args)) => author::command_problem(args.search, trace).await,
         Some(Command::Type(args)) => {

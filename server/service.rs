@@ -10,7 +10,7 @@ use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tonic::{Code, Request, Response, Status};
 
 use crate::config::ServerConfig;
-use crate::daycare::{DaycareRuntime, ExecutionUpdate, RuntimeBundle};
+use crate::daycare::{Commit, DaycareRuntime, ExecutionUpdate, RuntimeBundle};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::ipfilter::IpFilter;
@@ -22,16 +22,16 @@ use crate::passback::{
 };
 use crate::proto::code_grinder_service_server::CodeGrinderService;
 use crate::proto::{
-    AssignmentActionResult, AuthorProblemProgress, AuthorProblemResult, GetAssignmentRequest,
-    GetAssignmentResponse, GetProblemTypeRequest, GetProblemTypeResponse, GetProblemTypesRequest,
-    GetProblemTypesResponse, GetWorkspaceRequest, GetWorkspaceResponse, HelloRequest,
-    HelloResponse, ListAssignmentsRequest, ListAssignmentsResponse, RunAssignmentActionRequest,
-    RunAssignmentActionResponse, RunAuthorProblemRequest, RunAuthorProblemResponse, SaveMode,
-    SaveProblemSetRequest, SaveProblemSetResponse, SaveProblemTypeFilesRequest,
-    SaveProblemTypeFilesResponse, SaveProblemTypeRequest, SaveProblemTypeResponse,
-    SaveWorkspaceCommitRequest, SaveWorkspaceCommitResponse, SearchProblemCatalogRequest,
-    SearchProblemCatalogResponse, Version, author_problem_progress, run_assignment_action_response,
-    run_author_problem_request, run_author_problem_response,
+    AssignmentActionResult, AssignmentDetail, AuthorProblemProgress, AuthorProblemResult,
+    GetAssignmentRequest, GetAssignmentResponse, GetProblemTypeRequest, GetProblemTypeResponse,
+    GetProblemTypesRequest, GetProblemTypesResponse, GetWorkspaceRequest, GetWorkspaceResponse,
+    HelloRequest, HelloResponse, ListAssignmentsRequest, ListAssignmentsResponse,
+    RunAssignmentActionRequest, RunAssignmentActionResponse, RunAuthorProblemRequest,
+    RunAuthorProblemResponse, SaveMode, SaveProblemSetRequest, SaveProblemSetResponse,
+    SaveProblemTypeFilesRequest, SaveProblemTypeFilesResponse, SaveProblemTypeRequest,
+    SaveProblemTypeResponse, SaveWorkspaceCommitRequest, SaveWorkspaceCommitResponse,
+    SearchProblemCatalogRequest, SearchProblemCatalogResponse, Version, author_problem_progress,
+    run_assignment_action_response, run_author_problem_request, run_author_problem_response,
 };
 use crate::sessions::{LoginTokens, create_session, load_session_user_id};
 use crate::store::{self, UserRow};
@@ -222,7 +222,7 @@ impl CodeGrinderService for CodeGrinderServer {
                                 }
                                 AssignmentActionResult {
                                     save_status: saved.save_status,
-                                    grade: saved.bundle.commit,
+                                    grade: saved.bundle.commit.map(Into::into),
                                     locked_for_lms: saved.locked,
                                 }
                             } else {
@@ -317,7 +317,7 @@ impl CodeGrinderService for CodeGrinderServer {
                                 })?;
                                 completed = true;
                                 validated.push(commit.clone());
-                                author_problem_progress::Response::Validation(commit)
+                                author_problem_progress::Response::Validation(commit.into())
                             }
                         };
                         send_update(
@@ -426,6 +426,8 @@ impl CodeGrinderService for CodeGrinderServer {
         let current_user =
             self.authenticated_user(&request).await.map_err(AppError::grpc_status)?;
         let req = request.into_inner();
+        let detail = AssignmentDetail::try_from(req.detail)
+            .map_err(|_| Status::invalid_argument("unknown assignment detail"))?;
         let items = self
             .db
             .transaction_until(false, deadline, move |conn| {
@@ -434,6 +436,7 @@ impl CodeGrinderService for CodeGrinderServer {
                     &current_user,
                     &req.search,
                     req.include_student_context,
+                    detail,
                     ip_allowed,
                 )
             })
@@ -500,18 +503,15 @@ impl CodeGrinderService for CodeGrinderServer {
         Self::require_admin(&current_user).map_err(AppError::grpc_status)?;
         let actor = format!("{} ({})", current_user.user_name, current_user.user_id);
         let req = request.into_inner();
-        let problem_type = self
-            .db
+        let name = req.problem_type.clone();
+        self.db
             .transaction_until(true, deadline, move |conn| {
                 mutations::save_problem_type_files(conn, &req.problem_type, &req.files)
             })
             .await
             .map_err(AppError::grpc_status)?;
-        eprintln!(
-            "problem type files saved: actor={actor:?} problem_type={:?}",
-            problem_type.problem_type
-        );
-        Ok(Response::new(SaveProblemTypeFilesResponse { problem_type: Some(problem_type) }))
+        eprintln!("problem type files saved: actor={actor:?} problem_type={:?}", name);
+        Ok(Response::new(SaveProblemTypeFilesResponse {}))
     }
 
     async fn save_problem_type(
@@ -525,15 +525,14 @@ impl CodeGrinderService for CodeGrinderServer {
         let actor = format!("{} ({})", current_user.user_name, current_user.user_id);
         let req = request.into_inner();
         let problem_type_name = req.problem_type.clone();
-        let problem_types = self
-            .db
+        self.db
             .transaction_until(true, deadline, move |conn| {
                 mutations::save_problem_type(conn, &req.problem_type, &req.container, &req.actions)
             })
             .await
             .map_err(AppError::grpc_status)?;
         eprintln!("problem type saved: actor={actor:?} problem_type={problem_type_name:?}");
-        Ok(Response::new(SaveProblemTypeResponse { problem_types }))
+        Ok(Response::new(SaveProblemTypeResponse {}))
     }
 
     async fn get_assignment(
@@ -544,14 +543,19 @@ impl CodeGrinderService for CodeGrinderServer {
         let ip_allowed = self.ip_allowed(&request);
         let current_user =
             self.authenticated_user(&request).await.map_err(AppError::grpc_status)?;
-        let key = request
-            .into_inner()
-            .assignment
-            .ok_or_else(|| Status::invalid_argument("assignment is required"))?;
+        let req = request.into_inner();
+        let key =
+            req.assignment.ok_or_else(|| Status::invalid_argument("assignment is required"))?;
         let response = self
             .db
             .transaction_until(false, deadline, move |conn| {
-                store::get_assignment(conn, &current_user, &key, ip_allowed)
+                store::get_assignment(
+                    conn,
+                    &current_user,
+                    &key,
+                    ip_allowed,
+                    req.include_saved_steps,
+                )
             })
             .await
             .map_err(AppError::grpc_status)?;
@@ -603,18 +607,15 @@ impl CodeGrinderService for CodeGrinderServer {
         let req = request.into_inner();
         let mode = req.mode;
         let bundle = req.bundle.ok_or_else(|| Status::invalid_argument("bundle is required"))?;
-        let saved = self
-            .db
+        let id = bundle.problem_set.as_ref().map(|set| set.problem_set_id.clone());
+        self.db
             .transaction_until(true, deadline, move |conn| {
                 mutations::save_problem_set(conn, req.mode, &bundle)
             })
             .await
             .map_err(AppError::grpc_status)?;
-        eprintln!(
-            "problem set saved: actor={actor:?} mode={mode} problem_set={:?}",
-            saved.problem_set.as_ref().map(|set| &set.problem_set_id)
-        );
-        Ok(Response::new(SaveProblemSetResponse { bundle: Some(saved) }))
+        eprintln!("problem set saved: actor={actor:?} mode={mode} problem_set={:?}", id);
+        Ok(Response::new(SaveProblemSetResponse {}))
     }
 
     async fn save_workspace_commit(
@@ -625,10 +626,15 @@ impl CodeGrinderService for CodeGrinderServer {
         let ip_allowed = self.ip_allowed(&request);
         let current_user =
             self.authenticated_user(&request).await.map_err(AppError::grpc_status)?;
-        let commit = request
-            .into_inner()
-            .commit
-            .ok_or_else(|| Status::invalid_argument("commit is required"))?;
+        let req = request.into_inner();
+        let commit = Commit {
+            assignment: req.assignment,
+            problem_id: req.problem_id,
+            step: req.step,
+            note: req.note,
+            files: req.files,
+            ..Default::default()
+        };
         let (save_status, _) = self
             .db
             .transaction_until(true, deadline, move |conn| {
@@ -852,7 +858,7 @@ mod tests {
     use crate::config::{IpFilterConfig, ServerConfig};
     use crate::db::open_test_connection;
     use crate::proto::{
-        AssignmentKey, AuthorFile, AuthorProblemDraft, AuthorProblemStepDraft, Commit,
+        AssignmentKey, AuthorFile, AuthorProblemDraft, AuthorProblemStepDraft, CommitSaveStatus,
         GetProblemTypesRequest, ListAssignmentsRequest, ProblemTypeAction, SaveProblemTypeRequest,
         SearchProblemCatalogRequest,
     };
@@ -930,8 +936,10 @@ mod tests {
             course_id: "c1".into(),
             problem_set_id: "ps1".into(),
         };
-        let mut ordinary =
-            auth_request(GetAssignmentRequest { assignment: Some(key.clone()) }, &sessions.student);
+        let mut ordinary = auth_request(
+            GetAssignmentRequest { assignment: Some(key.clone()), include_saved_steps: true },
+            &sessions.student,
+        );
         ordinary.metadata_mut().insert("x-real-ip", "192.0.2.10".parse().unwrap());
         assert_eq!(
             service.get_assignment(ordinary).await.unwrap_err().code(),
@@ -944,8 +952,10 @@ mod tests {
             conn.execute("INSERT INTO quiz_sessions VALUES (?,'student','c1','ps1','configuration','192.0.2.10')",[hash])?;
             Ok(())
         }).await.unwrap();
-        let mut allowed =
-            auth_request(GetAssignmentRequest { assignment: Some(key.clone()) }, &sessions.student);
+        let mut allowed = auth_request(
+            GetAssignmentRequest { assignment: Some(key.clone()), include_saved_steps: true },
+            &sessions.student,
+        );
         allowed.metadata_mut().insert("x-real-ip", "192.0.2.10".parse().unwrap());
         assert!(service.get_assignment(allowed).await.is_ok());
         let mut wrong_ip = auth_request(HelloRequest::default(), &sessions.student);
@@ -954,11 +964,70 @@ mod tests {
         let mut other = auth_request(
             GetAssignmentRequest {
                 assignment: Some(AssignmentKey { user_id: "other".into(), ..key }),
+                include_saved_steps: true,
             },
             &sessions.student,
         );
         other.metadata_mut().insert("x-real-ip", "192.0.2.10".parse().unwrap());
         assert_eq!(service.get_assignment(other).await.unwrap_err().code(), Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn protocol_save_and_inspect_ungraded_step() {
+        let (service, sessions) = execution_service("exit 0").await;
+        let input = assignment_action("grade");
+        let save = SaveWorkspaceCommitRequest {
+            assignment: input.assignment,
+            problem_id: input.problem_id,
+            step: input.step,
+            note: "sync".into(),
+            files: input.files,
+        };
+        let reply = service
+            .save_workspace_commit(auth_request(save, &sessions.student))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(reply.save_status, CommitSaveStatus::Saved as i32);
+        let listing = service
+            .list_assignments(auth_request(
+                ListAssignmentsRequest {
+                    include_student_context: true,
+                    detail: AssignmentDetail::SavedSteps as i32,
+                    ..Default::default()
+                },
+                &sessions.instructor,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let rows = listing.items;
+        assert_eq!(rows.len(), 2);
+        let saved =
+            rows.iter().find(|row| row.assignment.as_ref().unwrap().user_id == "student").unwrap();
+        let selected = service
+            .get_assignment(auth_request(
+                GetAssignmentRequest {
+                    assignment: saved.assignment.clone(),
+                    include_saved_steps: true,
+                },
+                &sessions.instructor,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(selected.problems, saved.problems);
+        assert_eq!(selected.assignment_score, Some(saved.assignment_score));
+        assert_eq!(selected.user_name.as_ref(), Some(&saved.user_name));
+        assert_eq!(selected.user_login.as_ref(), Some(&saved.user_login));
+        assert_eq!(selected.last_activity_at, saved.last_activity_at);
+        assert!(selected.sync_revision.is_none());
+        let steps = &saved.problems[0].steps;
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].score, None);
+        assert!(steps[0].created_at.is_some());
+        assert_eq!(steps[0].updated_at, saved.last_activity_at);
+        assert_eq!(rows.iter().filter(|row| row.problems[0].steps.is_empty()).count(), 1);
     }
 
     #[tokio::test]
@@ -1901,7 +1970,7 @@ mod tests {
                 step_number: 1,
                 problem_type: "python".to_owned(),
                 note: "step".to_owned(),
-                weight: 1.0,
+                weight: 1,
                 files: vec![AuthorFile {
                     path: "answer.txt".to_owned(),
                     content: b"solution".to_vec(),

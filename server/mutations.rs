@@ -6,17 +6,15 @@ use ignore::Match;
 use ignore::gitignore::GitignoreBuilder;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::daycare::{RuntimeBundle, RuntimeLimits};
+use crate::daycare::{Commit, RuntimeBundle, RuntimeLimits};
 use crate::error::{AppError, AppResult};
 use crate::files::validate_file_map;
 use crate::proto::{
-    AssignmentKey, AuthorProblemDraft, Commit, CommitSaveStatus, ProblemSetBundle,
-    ProblemSetProblem, ProblemType, ProblemTypeAction, RunAssignmentActionRequest, SaveMode,
+    AssignmentKey, AuthorProblemDraft, CommitSaveStatus, ProblemSetBundle, ProblemType,
+    ProblemTypeAction, RunAssignmentActionRequest, SaveMode,
 };
-use crate::store::{
-    UserRow, list_problem_types, load_problem_type, student_owned_paths_from_whitelist_json,
-};
-use crate::timeutil::{db_time, now_utc, timestamp, timestamp_to_utc};
+use crate::store::{UserRow, load_problem_type, student_owned_paths_from_whitelist_json};
+use crate::timeutil::{db_time, now_utc, timestamp_to_utc};
 
 #[derive(Clone, Debug)]
 pub struct CommitResult {
@@ -68,7 +66,6 @@ pub fn prepare_local_problem(
         return Err(AppError::BadRequest("problem must contain at least one step".to_owned()));
     }
     let prepared_at = now_utc();
-    let now = timestamp(prepared_at);
     let problem = PreparedProblemMetadata {
         problem_id: draft.problem_id.clone(),
         problem_note: draft.problem_note.clone(),
@@ -139,8 +136,6 @@ pub fn prepare_local_problem(
             action: action_name.to_owned(),
             note: "author validation".to_owned(),
             files: solution.clone(),
-            created_at: Some(now),
-            updated_at: Some(now),
             ..Commit::default()
         };
         let mut files = regular.clone();
@@ -184,15 +179,12 @@ pub fn prepare_assignment_action(
 ) -> AppResult<CommitResult> {
     // Caller input contains only editable work and execution intent. Identity,
     // timestamps, system files, commands, and limits come from trusted state.
-    let now = timestamp(now_utc());
     let commit = Commit {
         assignment: request.assignment,
         problem_id: request.problem_id,
         step: request.step,
         note: request.note,
         files: request.files,
-        created_at: Some(now),
-        updated_at: Some(now),
         ..Commit::default()
     };
     let result =
@@ -298,7 +290,7 @@ pub fn save_problem_type_files(
     conn: &Connection,
     problem_type: &str,
     files: &FileMap,
-) -> AppResult<ProblemType> {
+) -> AppResult<()> {
     if problem_type.trim().is_empty() {
         return Err(AppError::BadRequest("problem type is required".to_owned()));
     }
@@ -310,12 +302,17 @@ pub fn save_problem_type_files(
     )
     .optional()?
     .ok_or_else(|| AppError::NotFound("problem type not found".to_owned()))?;
-    conn.execute("DELETE FROM problem_type_files WHERE problem_type = ?", params![problem_type])?;
+    conn.execute(
+        "DELETE FROM problem_type_files WHERE problem_type = ? AND path NOT IN (SELECT value FROM json_each(?))",
+        params![problem_type, serde_json::to_string(&files.keys().collect::<Vec<_>>())?],
+    )?;
+    let mut save = conn.prepare(
+        "INSERT INTO problem_type_files(problem_type, path, content) VALUES (?, ?, ?)
+         ON CONFLICT(problem_type, path) DO UPDATE SET content = excluded.content
+         WHERE content IS NOT excluded.content",
+    )?;
     for (path, content) in files {
-        conn.execute(
-            "INSERT INTO problem_type_files(problem_type, path, content) VALUES (?, ?, ?)",
-            params![problem_type, path, content],
-        )?;
+        save.execute(params![problem_type, path, content])?;
     }
     // Canonical files are part of every dependent problem's workspace.
     conn.execute(
@@ -323,7 +320,7 @@ pub fn save_problem_type_files(
          WHERE problem_id IN (SELECT problem_id FROM problem_steps WHERE problem_type = ?)",
         params![db_time(now_utc()), problem_type],
     )?;
-    load_problem_type(conn, problem_type)
+    Ok(())
 }
 
 pub fn save_problem_type(
@@ -331,7 +328,7 @@ pub fn save_problem_type(
     problem_type: &str,
     container: &str,
     actions: &BTreeMap<String, ProblemTypeAction>,
-) -> AppResult<Vec<ProblemType>> {
+) -> AppResult<()> {
     if problem_type.trim().is_empty() || container.trim().is_empty() {
         return Err(AppError::BadRequest("problem type and container are required".to_owned()));
     }
@@ -382,7 +379,7 @@ pub fn save_problem_type(
         let values = std::iter::once(problem_type.to_owned()).chain(present).collect::<Vec<_>>();
         conn.execute(&sql, rusqlite::params_from_iter(values))?;
     }
-    list_problem_types(conn)
+    Ok(())
 }
 
 fn validate_action(name: &str, action: &ProblemTypeAction) -> AppResult<()> {
@@ -405,15 +402,11 @@ fn validate_action(name: &str, action: &ProblemTypeAction) -> AppResult<()> {
     Ok(())
 }
 
-fn require_positive_integer_weight(value: f64, label: &str) -> AppResult<i64> {
-    if value.fract() != 0.0 {
-        return Err(AppError::BadRequest(format!("{label} must be an integer")));
-    }
-    let out = value as i64;
-    if out <= 0 {
+fn require_positive_integer_weight(value: i64, label: &str) -> AppResult<i64> {
+    if value <= 0 {
         return Err(AppError::BadRequest(format!("{label} must be greater than zero")));
     }
-    Ok(out)
+    Ok(value)
 }
 
 fn filtered_author_files(
@@ -616,13 +609,17 @@ fn validate_assigned_problem_set_shape(
     }
     let old_shape = conn
         .prepare(
-            "SELECT problem_id, COALESCE(first_step, 0), COALESCE(last_step, 0)
+            "SELECT problem_id, first_step, last_step
              FROM problem_set_problems
              WHERE problem_set_id = ?
              ORDER BY problem_id",
         )?
         .query_map(params![problem_set_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut new_shape = bundle
@@ -677,11 +674,7 @@ fn create_default_problem_set(
     Ok(())
 }
 
-pub fn save_problem_set(
-    conn: &Connection,
-    mode: i32,
-    bundle: &ProblemSetBundle,
-) -> AppResult<ProblemSetBundle> {
+pub fn save_problem_set(conn: &Connection, mode: i32, bundle: &ProblemSetBundle) -> AppResult<()> {
     let problem_set = bundle
         .problem_set
         .as_ref()
@@ -697,7 +690,7 @@ pub fn save_problem_set(
         problem_set.updated_at.as_ref().map(timestamp_to_utc).transpose()?.unwrap_or_else(now_utc);
     conn.execute(
         "INSERT INTO problem_sets(problem_set_id, problem_set_note, problem_set_tags, continues_problem_set_id, problem_set_created_at, problem_set_updated_at)
-         VALUES (?, ?, ?, NULLIF(?, ''), ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(problem_set_id) DO UPDATE SET problem_set_note = excluded.problem_set_note, problem_set_tags = excluded.problem_set_tags, continues_problem_set_id = excluded.continues_problem_set_id, problem_set_updated_at = excluded.problem_set_updated_at",
         params![
             problem_set.problem_set_id,
@@ -718,11 +711,11 @@ pub fn save_problem_set(
             &format!("problem {} weight", problem.problem_id),
         )?;
         conn.execute(
-            "INSERT INTO problem_set_problems(problem_set_id, problem_id, problem_weight, first_step, last_step) VALUES (?, ?, ?, NULLIF(?, 0), NULLIF(?, 0))",
+            "INSERT INTO problem_set_problems(problem_set_id, problem_id, problem_weight, first_step, last_step) VALUES (?, ?, ?, ?, ?)",
             params![problem_set.problem_set_id, problem.problem_id, problem_weight, problem.first_step, problem.last_step],
         )?;
     }
-    Ok(bundle.clone())
+    Ok(())
 }
 
 fn validate_problem_set_shape(conn: &Connection, bundle: &ProblemSetBundle) -> AppResult<()> {
@@ -730,9 +723,12 @@ fn validate_problem_set_shape(conn: &Connection, bundle: &ProblemSetBundle) -> A
         .problem_set
         .as_ref()
         .ok_or_else(|| AppError::BadRequest("problem set is required".to_owned()))?;
-    let sliced =
-        bundle.problem_set_problems.iter().filter(|p| p.first_step > 0 || p.last_step > 0).count();
-    if !pset.continues_problem_set_id.is_empty() && sliced == 0 {
+    let sliced = bundle
+        .problem_set_problems
+        .iter()
+        .filter(|p| p.first_step.is_some() || p.last_step.is_some())
+        .count();
+    if pset.continues_problem_set_id.is_some() && sliced == 0 {
         return Err(AppError::BadRequest(
             "continues_problem_set_id requires a sliced problem set".to_owned(),
         ));
@@ -747,16 +743,21 @@ fn validate_problem_set_shape(conn: &Connection, bundle: &ProblemSetBundle) -> A
         .problem_set_problems
         .first()
         .ok_or_else(|| AppError::BadRequest("sliced problem set is empty".to_owned()))?;
-    validate_slice_bounds(conn, slice)?;
-    if slice.first_step == 1 {
-        if !pset.continues_problem_set_id.is_empty() {
+    let (Some(first), Some(last)) = (slice.first_step, slice.last_step) else {
+        return Err(AppError::BadRequest(
+            "sliced problem sets require first_step and last_step".into(),
+        ));
+    };
+    validate_slice_bounds(conn, &slice.problem_id, first, last)?;
+    if first == 1 {
+        if pset.continues_problem_set_id.is_some() {
             return Err(AppError::BadRequest(
                 "first slice must not continue another problem set".to_owned(),
             ));
         }
         return Ok(());
     }
-    if pset.continues_problem_set_id.is_empty() {
+    if pset.continues_problem_set_id.is_none() {
         return Err(AppError::BadRequest(
             "sliced problem sets after step 1 require continues_problem_set_id".to_owned(),
         ));
@@ -790,7 +791,7 @@ fn validate_problem_set_shape(conn: &Connection, bundle: &ProblemSetBundle) -> A
     if previous_first_step.is_none() {
         return Err(AppError::BadRequest("continued problem set must be sliced".to_owned()));
     }
-    if *previous_last_step != slice.first_step - 1 {
+    if *previous_last_step != first - 1 {
         return Err(AppError::BadRequest(
             "continued problem set must end at the previous step".to_owned(),
         ));
@@ -798,13 +799,18 @@ fn validate_problem_set_shape(conn: &Connection, bundle: &ProblemSetBundle) -> A
     Ok(())
 }
 
-fn validate_slice_bounds(conn: &Connection, slice: &ProblemSetProblem) -> AppResult<()> {
-    if slice.first_step <= 0 || slice.last_step <= 0 {
+fn validate_slice_bounds(
+    conn: &Connection,
+    problem_id: &str,
+    first: i64,
+    last: i64,
+) -> AppResult<()> {
+    if first <= 0 || last <= 0 {
         return Err(AppError::BadRequest(
             "sliced problem sets require first_step and last_step".to_owned(),
         ));
     }
-    if slice.last_step < slice.first_step {
+    if last < first {
         return Err(AppError::BadRequest(
             "last_step must be greater than or equal to first_step".to_owned(),
         ));
@@ -812,17 +818,17 @@ fn validate_slice_bounds(conn: &Connection, slice: &ProblemSetProblem) -> AppRes
     let max_step = conn
         .query_row(
             "SELECT MAX(step_number) FROM problem_steps WHERE problem_id = ?",
-            params![slice.problem_id],
+            params![problem_id],
             |row| row.get::<_, Option<i64>>(0),
         )?
         .unwrap_or(0);
     if max_step == 0 {
-        return Err(AppError::BadRequest(format!("problem {:?} does not exist", slice.problem_id)));
+        return Err(AppError::BadRequest(format!("problem {:?} does not exist", problem_id)));
     }
-    if slice.last_step > max_step {
+    if last > max_step {
         return Err(AppError::BadRequest(format!(
             "slice ends after final step for problem {:?}",
-            slice.problem_id
+            problem_id
         )));
     }
     Ok(())
@@ -1025,7 +1031,7 @@ fn persist_commit(
         CommitPersistence::FilesOnly => {
             conn.execute(
                 "INSERT INTO commits(user_id, course_id, problem_set_id, problem_id, step_number, action, note, transcript, report_card, score, commit_created_at, commit_updated_at)
-                 VALUES (?, ?, ?, ?, ?, '', ?, '[]', 'null', 0.0, ?, ?)
+                 VALUES (?, ?, ?, ?, ?, '', ?, '[]', 'null', NULL, ?, ?)
                  ON CONFLICT(user_id, course_id, problem_set_id, problem_id, step_number) DO UPDATE SET
                     note = excluded.note,
                     commit_updated_at = excluded.commit_updated_at",
@@ -1157,6 +1163,28 @@ mod tests {
         AuthorFile, AuthorProblemStepDraft, ProblemSet, ProblemSetProblem, ReportCard,
         ReportCardResult,
     };
+    use crate::store::list_problem_types;
+
+    #[test]
+    fn protocol_type_list_omits_files_and_save_preserves_retained_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_connection(&dir.path().join("db.sqlite")).unwrap();
+        seed_problem_type(&conn);
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER preserve_runner BEFORE DELETE ON problem_type_files
+            WHEN OLD.path = 'runner.py' BEGIN SELECT RAISE(ABORT, 'retained path deleted'); END;",
+        )
+        .unwrap();
+        let mut files =
+            BTreeMap::from([("runner.py".into(), b"updated".to_vec()), ("old".into(), vec![])]);
+        save_problem_type_files(&conn, "python", &files).unwrap();
+        files.remove("old");
+        save_problem_type_files(&conn, "python", &files).unwrap();
+        assert_eq!(load_problem_type(&conn, "python").unwrap().files, files);
+        let types = list_problem_types(&conn).unwrap();
+        assert!(types[0].files.is_empty());
+        assert!(types[0].actions.contains_key("grade"));
+    }
 
     #[test]
     fn problem_type_action_save_replaces_absent_actions_without_recreating_type() {
@@ -1207,10 +1235,9 @@ mod tests {
                 max_threads: 32,
             },
         )]);
-        let types = save_problem_type(&conn, "python", "image:v2", &second).unwrap();
+        save_problem_type(&conn, "python", "image:v2", &second).unwrap();
 
-        let python =
-            types.into_iter().find(|problem_type| problem_type.problem_type == "python").unwrap();
+        let python = load_problem_type(&conn, "python").unwrap();
         assert_eq!(python.container, "image:v2");
         assert_eq!(python.actions.keys().cloned().collect::<Vec<_>>(), vec!["grade"]);
         assert_eq!(python.actions["grade"].command, "pytest");
@@ -1232,7 +1259,7 @@ mod tests {
         let row = stored_commit(&conn);
         assert_eq!(row.0, "");
         assert_eq!(row.1, "null");
-        assert_eq!(row.2, 0.0);
+        assert_eq!(row.2, None);
         assert_eq!(stored_file(&conn, "answer.txt"), b"new");
     }
 
@@ -1253,7 +1280,7 @@ mod tests {
         let report: serde_json::Value = serde_json::from_str(&row.1).unwrap();
         assert_eq!(report["passed"], true);
         assert_eq!(report["note"], "ok");
-        assert_eq!(row.2, 1.0);
+        assert_eq!(row.2, Some(1.0));
         assert_eq!(stored_file(&conn, "answer.txt"), b"changed");
     }
 
@@ -1424,7 +1451,7 @@ mod tests {
                 step_number: 1,
                 problem_type: "python".to_owned(),
                 note: "step one".to_owned(),
-                weight: 1.0,
+                weight: 1,
                 files: vec![
                     file("answer.txt", b"solution"),
                     file("tests.py", b"old tests"),
@@ -1481,7 +1508,7 @@ mod tests {
                 step_number: 1,
                 problem_type: "python".to_owned(),
                 note: "updated step one".to_owned(),
-                weight: 2.0,
+                weight: 2,
                 files: vec![
                     file("answer.txt", b"updated solution"),
                     file("tests.py", b"new tests"),
@@ -1565,7 +1592,7 @@ mod tests {
                         step_number,
                         problem_type: "python".to_owned(),
                         note: "Step".to_owned(),
-                        weight: 1.0,
+                        weight: 1,
                         files: vec![file("answer.txt", b"solution")],
                         starter_files: if step_number == 1 {
                             vec![file("answer.txt", b"starter")]
@@ -1675,7 +1702,7 @@ mod tests {
                     step_number: 1,
                     problem_type: "python".to_owned(),
                     note: "step one".to_owned(),
-                    weight: 1.0,
+                    weight: 1,
                     files: vec![file("answer.txt", b"solution")],
                     starter_files: vec![file("answer.txt", b"starter")],
                 },
@@ -1683,7 +1710,7 @@ mod tests {
                     step_number: 2,
                     problem_type: "python".to_owned(),
                     note: "step two".to_owned(),
-                    weight: 1.0,
+                    weight: 1,
                     files: vec![file("answer.txt", b"solution")],
                     starter_files: Vec::new(),
                 },
@@ -1703,7 +1730,7 @@ mod tests {
                 step_number: 1,
                 problem_type: "other".to_owned(),
                 note: "step one".to_owned(),
-                weight: 1.0,
+                weight: 1,
                 files: vec![file("answer.txt", b"solution")],
                 starter_files: vec![file("answer.txt", b"starter")],
             }],
@@ -1726,7 +1753,7 @@ mod tests {
         seed_assignment(&conn, "ps1");
 
         let mut weight_only = problem_set_bundle("ps1", "", &[problem_set_problem("p1", 1, 1)]);
-        weight_only.problem_set_problems[0].weight = 2.0;
+        weight_only.problem_set_problems[0].weight = 2;
         save_problem_set(&conn, SaveMode::Update as i32, &weight_only).unwrap();
 
         let slice_change = problem_set_bundle("ps1", "", &[problem_set_problem("p1", 1, 2)]);
@@ -1755,7 +1782,7 @@ mod tests {
                 step_number: 1,
                 problem_type: "python".to_owned(),
                 note: "step".to_owned(),
-                weight: 1.0,
+                weight: 1,
                 files: vec![
                     file("answer.txt", b"solution"),
                     file("src/.gitignore", b"*.tmp\n!important.tmp\n"),
@@ -1787,7 +1814,7 @@ mod tests {
                 step_number: 1,
                 problem_type: "python".to_owned(),
                 note: "step".to_owned(),
-                weight: 1.0,
+                weight: 1,
                 files: vec![
                     file(".gitignore", b"_starter/*.txt\n"),
                     file("answer.txt", b"solution"),
@@ -1817,7 +1844,7 @@ mod tests {
                 step_number: 1,
                 problem_type: "python".to_owned(),
                 note: "step".to_owned(),
-                weight: 1.0,
+                weight: 1,
                 files: vec![file("answer.txt", b"solution")],
                 starter_files: vec![file("runner.py", b"bad")],
             }],
@@ -1850,7 +1877,7 @@ mod tests {
                 step_number: 1,
                 problem_type: "python".to_owned(),
                 note: "step".to_owned(),
-                weight: 1.0,
+                weight: 1,
                 files: vec![file("answer.txt", b"solution"), file("demo.py", b"demo")],
                 starter_files: vec![file("answer.txt", b"starter")],
             }],
@@ -2131,7 +2158,7 @@ mod tests {
         assert_eq!(count, 0);
     }
 
-    fn stored_commit(conn: &Connection) -> (String, String, f64) {
+    fn stored_commit(conn: &Connection) -> (String, String, Option<f64>) {
         conn.query_row(
             "SELECT action, report_card, score FROM commits WHERE user_id = 'u1' AND course_id = 'c1' AND problem_set_id = 'ps1' AND problem_id = 'p1' AND step_number = 1",
             [],
@@ -2228,7 +2255,7 @@ mod tests {
                 problem_set_id: problem_set_id.to_owned(),
                 problem_set_note: "Set".to_owned(),
                 problem_set_tags: Vec::new(),
-                continues_problem_set_id: continues.to_owned(),
+                continues_problem_set_id: (!continues.is_empty()).then(|| continues.to_owned()),
                 ..ProblemSet::default()
             }),
             problem_set_problems: problems.to_vec(),
@@ -2238,10 +2265,9 @@ mod tests {
     fn problem_set_problem(problem_id: &str, first_step: i64, last_step: i64) -> ProblemSetProblem {
         ProblemSetProblem {
             problem_id: problem_id.to_owned(),
-            weight: 1.0,
-            first_step,
-            last_step,
-            ..ProblemSetProblem::default()
+            weight: 1,
+            first_step: (first_step != 0).then_some(first_step),
+            last_step: (last_step != 0).then_some(last_step),
         }
     }
 }

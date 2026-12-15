@@ -2,9 +2,9 @@ use crate::client::Session;
 use crate::error::{CliError, Result, fail};
 use crate::files::clean_relative_path;
 use crate::proto::codegrinder::{
-    AssignmentActionResult, AuthorProblemResult, Commit, EventMessage, RunAssignmentActionRequest,
-    RunAuthorProblemRequest, author_problem_progress, run_assignment_action_response,
-    run_author_problem_response,
+    AssignmentActionResult, AuthorProblemResult, EventMessage, GradeResult,
+    RunAssignmentActionRequest, RunAuthorProblemRequest, author_problem_progress,
+    run_assignment_action_response, run_author_problem_response,
 };
 use crate::transcript::{dump_event, dump_transcript};
 use std::fs;
@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use tokio::time::Instant;
 
-pub fn commit_passed(commit: &Commit) -> bool {
+pub fn commit_passed(commit: &GradeResult) -> bool {
     commit.report_card.as_ref().is_some_and(|report| report.passed) && commit.score == 1.0
 }
 
@@ -119,20 +119,20 @@ fn process_event(event: EventMessage, directory: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{commit_passed, process_event};
-    use crate::proto::codegrinder::{Commit, EventMessage, ReportCard};
+    use crate::proto::codegrinder::{EventMessage, GradeResult, ReportCard};
     use std::collections::BTreeMap;
 
     #[test]
     fn commit_passed_requires_report_card_and_perfect_score() {
-        assert!(commit_passed(&Commit {
+        assert!(commit_passed(&GradeResult {
             report_card: Some(ReportCard { passed: true, ..ReportCard::default() }),
             score: 1.0,
-            ..Commit::default()
+            ..GradeResult::default()
         }));
-        assert!(!commit_passed(&Commit {
+        assert!(!commit_passed(&GradeResult {
             report_card: Some(ReportCard { passed: true, ..ReportCard::default() }),
             score: 0.5,
-            ..Commit::default()
+            ..GradeResult::default()
         }));
     }
 

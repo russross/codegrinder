@@ -30,7 +30,7 @@ Assignment discovery uses `ListAssignments` with no search or student context an
 
 1. Before a user-driven assignment or problem transition, flush tabs and persist dirty work. If it remains dirty after the response, abort the transition and retain the current workspace.
 2. Sort problem summaries by ID. Prefer the requested unfinished problem, otherwise the first unfinished problem, otherwise the first problem.
-3. Fetch `GetWorkspace` with step zero, `CURRENT`, contents included, and solutions excluded. Verify the returned problem ID. Use the server's current step and slice bounds.
+3. Fetch `GetWorkspace` with the step omitted, `CURRENT`, contents included, and solutions excluded. Verify the returned problem ID. Use the server's current step and slice bounds.
 4. Replace the displayed file tree and tabs from the owned maps, render instructions from workspace files, install the official editable-path set, and derive action buttons from the returned actions. Mark this loaded workspace clean.
 5. Activate the configured local runtime for that problem type. A problem with no local runtime can still use server-backed workflows; lack of browser execution must not fabricate a grading result.
 
@@ -44,7 +44,7 @@ Editor changes schedule a save after 30 seconds of inactivity. Blur requests a s
 
 1. Flush all tabs, capture the current problem, file snapshot, and revision, and skip clean or already-queued revisions. Chain sync after earlier sync requests; an earlier rejection must not permanently poison the chain.
 2. Refresh that explicit step through `GetWorkspace(CURRENT)`. Update workspace metadata/system files while retaining the captured local student bytes for submission.
-3. Call `SaveWorkspaceCommit` with only student files, empty action, and note `web autosave`. Do not call runtime preparation for autosave.
+3. Call `SaveWorkspaceCommit` with only student files and note `web autosave`. Do not call runtime preparation for autosave.
 4. Only `SAVED` acknowledges the captured revision, and only against the same still-selected problem. Newer revisions remain dirty. Non-saved outcomes display their reason and permit another submission.
 5. On a thrown save failure, retain dirty state and schedule another autosave attempt. A transition that required successful persistence must not replace the unsaved workspace.
 

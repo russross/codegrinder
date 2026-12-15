@@ -1,7 +1,7 @@
 use crate::error::{CliError, Result};
 use crate::proto::codegrinder::{
     AssignmentDownloadStatus, AssignmentKey, AssignmentListItem, AssignmentProblemProgress,
-    GetAssignmentResponse, ProblemCatalogSet,
+    ProblemCatalogSet, StepProgress,
 };
 use chrono::DateTime;
 use chrono_tz::Tz;
@@ -9,6 +9,7 @@ use libc::{localtime_r, strftime, tm};
 use prost_types::Timestamp;
 use std::collections::BTreeMap;
 use std::ffi::CStr;
+use std::fmt::Write;
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -79,90 +80,116 @@ fn last_activity(item: &AssignmentListItem) -> Option<(i64, i32)> {
     item.last_activity_at.as_ref().map(|ts| (ts.seconds, ts.nanos))
 }
 
-pub fn print_student_assignment_items(rows: &[StudentAssignment<'_>]) {
-    let id_width =
-        rows.iter().map(|(key, _)| key.problem_set_id.chars().count()).max().unwrap_or(0);
+pub fn print_student_assignment_items(rows: &[StudentAssignment<'_>], verbose: bool) -> Result<()> {
     let timezone = local_time_zone();
-    let mut previous = None;
-    for &(key, item) in rows {
-        let group = (&key.user_id, &key.course_id);
-        if previous != Some(group) {
-            if previous.is_some() {
-                println!();
-            }
-            print_student_course_header(item);
-            previous = Some(group);
+    for (index, group) in rows
+        .chunk_by(|(a, _), (b, _)| a.user_id == b.user_id && a.course_id == b.course_id)
+        .enumerate()
+    {
+        if index > 0 {
+            println!();
         }
-        let percent = completion_percent(item.assignment_score);
+        let item = group[0].1;
+        let header = format!("{} ({}), {}", item.user_name, item.user_login, item.course_name);
+        println!("{header}");
+        println!("{}", "-".repeat(header.chars().count()));
+        print!("{}", student_table(group, verbose, timezone)?);
+    }
+    Ok(())
+}
+
+fn with_note(label: String, note: &str) -> String {
+    if note.is_empty() { label } else { format!("{label} ({})", note.replace(['\r', '\n'], " ")) }
+}
+
+fn student_table(
+    rows: &[StudentAssignment<'_>],
+    verbose: bool,
+    timezone: Option<Tz>,
+) -> Result<String> {
+    let mut lines = vec![("Done  Problem Set".to_owned(), "Last Modified".to_owned())];
+    for &(key, item) in rows {
+        let label = with_note(
+            format!("{:>3}%  {}", completion_percent(item.assignment_score), key.problem_set_id),
+            &item.problem_set_note,
+        );
         let when = item.last_activity_at.as_ref().map_or_else(
             || "No saved work".to_owned(),
             |ts| format_local_timestamp(ts.seconds, timezone),
         );
-        println!("{percent:>3}%  {:<id_width$}  {when}", key.problem_set_id);
+        lines.push((label, when));
+        if !verbose {
+            continue;
+        }
+        for problem in &item.problems {
+            let label = with_note(
+                format!(
+                    "    {:>3}%  problem:{}",
+                    completion_percent(problem.problem_score),
+                    problem.problem_id
+                ),
+                &problem.problem_note,
+            );
+            lines.push((label, String::new()));
+            let mut saved = problem.steps.iter().peekable();
+            for number in problem.first_step_number..=problem.last_step_number {
+                let step = saved.next_if(|step| step.step_number == number);
+                let current = number == problem.current_step_number;
+                if !current && step.is_none() {
+                    continue;
+                }
+                let indent = if current { "    --> " } else { "        " };
+                let score = step.and_then(|s| s.score).map_or_else(
+                    || "---".to_owned(),
+                    |value| format!("{}%", completion_percent(value)),
+                );
+                let note = step.map_or(problem.step_note.as_str(), |s| s.step_note.as_str());
+                let label = with_note(
+                    format!("{indent}{score:>4}  step:{number}/{}", problem.last_step_number),
+                    note,
+                );
+                let times = match step {
+                    None => "No saved work".to_owned(),
+                    Some(StepProgress {
+                        created_at: Some(created),
+                        updated_at: Some(updated),
+                        ..
+                    }) => format!(
+                        "created:{:<19}  modified:{}",
+                        format_local_timestamp(created.seconds, timezone),
+                        format_local_timestamp(updated.seconds, timezone)
+                    ),
+                    Some(_) => {
+                        return Err(CliError::Message(
+                            "server omitted saved step timestamps".into(),
+                        ));
+                    }
+                };
+                lines.push((label, times));
+            }
+        }
     }
-}
-
-pub fn print_student_assignment_report(
-    key: &AssignmentKey,
-    item: &AssignmentListItem,
-    info: &GetAssignmentResponse,
-) {
-    print_student_course_header(item);
-    let percent = completion_percent(item.assignment_score);
-    let title = assignment_title(item);
-    if title == key.problem_set_id {
-        println!("{percent:>3}%  {title}");
-    } else {
-        println!("{percent:>3}%  {} ({title})", key.problem_set_id);
-    }
-    println!();
-    let problems: Vec<_> = info
-        .problems
+    let width = lines
         .iter()
-        .map(|problem| {
-            let name = if problem.problem_note.is_empty() {
-                &problem.problem_id
-            } else {
-                &problem.problem_note
-            };
-            (problem, name.replace('\n', " "), problem_step_label(problem))
-        })
-        .collect();
-    let name_width = problems
-        .iter()
-        .map(|(_, name, _)| name.chars().count())
+        .filter(|(_, time)| !time.is_empty())
+        .map(|(label, _)| label.chars().count())
         .max()
-        .unwrap_or(0)
-        .max("Problem".len());
-    let step_width =
-        problems.iter().map(|(_, _, step)| step.len()).max().unwrap_or(0).max("Step".len());
-    println!("  {:>4}  {:>step_width$}  {:<name_width$}  Step note", "Done", "Step", "Problem");
-    for (problem, name, step) in problems {
-        let percent = completion_percent(problem.problem_score);
-        let step_note = problem.step_note.replace('\n', " ");
-        println!("  {percent:>3}%  {step:>step_width$}  {name:<name_width$}  {step_note}");
+        .unwrap_or_default();
+    let mut output = String::new();
+    for (label, time) in lines {
+        if time.is_empty() {
+            writeln!(output, "{label}").unwrap();
+        } else {
+            writeln!(output, "{label:<width$}  {time}").unwrap();
+        }
     }
-}
-
-fn print_student_course_header(item: &AssignmentListItem) {
-    let header = format!("{} ({}), {}", item.user_name, item.user_login, item.course_name);
-    println!("{header}");
-    println!("{}", "-".repeat(header.chars().count()));
+    Ok(output)
 }
 
 fn scoped_step(problem: &AssignmentProblemProgress) -> String {
     let position = problem.current_step_number - problem.first_step_number + 1;
     let count = problem.last_step_number - problem.first_step_number + 1;
     format!("{position}/{count}")
-}
-
-fn problem_step_label(problem: &AssignmentProblemProgress) -> String {
-    let step = scoped_step(problem);
-    if problem.first_step_number > 1 {
-        format!("{step} (step {})", problem.current_step_number)
-    } else {
-        step
-    }
 }
 
 fn completion_percent(score: f64) -> i64 {
@@ -199,7 +226,10 @@ pub fn print_assignment_row(
     let percent = completion_percent(item.assignment_score);
     let title = assignment_title(item).replace(['\r', '\n'], " ");
     let suffix = if item.download_status() == AssignmentDownloadStatus::PrereqNotReady {
-        format!(" waiting for {}", item.prerequisite_problem_set_id)
+        format!(
+            " waiting for {}",
+            item.prerequisite_problem_set_id.as_deref().unwrap_or("prerequisite")
+        )
     } else {
         String::new()
     };
@@ -371,13 +401,70 @@ fn local_date(seconds: i64, timezone: Option<Tz>, pattern: &CStr) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        assignment_dates, course_directory, format_local_timestamp, list_rows, problem_step_label,
-        sorted_student_assignment_items,
+        assignment_dates, course_directory, format_local_timestamp, list_rows,
+        sorted_student_assignment_items, student_table,
     };
-    use crate::proto::codegrinder::{AssignmentKey, AssignmentListItem, AssignmentProblemProgress};
+    use crate::proto::codegrinder::{
+        AssignmentKey, AssignmentListItem, AssignmentProblemProgress, StepProgress,
+    };
     use chrono::DateTime;
     use chrono_tz::America::Denver;
     use prost_types::Timestamp;
+
+    #[test]
+    fn student_tables_align_saved_steps_and_mark_the_original_current_step() {
+        let key = AssignmentKey { problem_set_id: "set".into(), ..Default::default() };
+        let saved = StepProgress {
+            step_number: 4,
+            score: Some(0.0),
+            created_at: Some(Timestamp::default()),
+            updated_at: Some(Timestamp { seconds: 119, nanos: 0 }),
+            step_note: "Read".into(),
+        };
+        let item = AssignmentListItem {
+            problem_set_note: "Example".into(),
+            assignment_title: "Canvas title".into(),
+            last_activity_at: saved.updated_at,
+            problems: vec![AssignmentProblemProgress {
+                problem_id: "loops".into(),
+                problem_note: "Count".into(),
+                first_step_number: 4,
+                current_step_number: 5,
+                last_step_number: 5,
+                steps: vec![
+                    saved.clone(),
+                    StepProgress {
+                        step_number: 5,
+                        score: None,
+                        step_note: "Write".into(),
+                        ..saved
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rows = [(&key, &item)];
+        let regular = student_table(&rows, false, Some(Denver)).unwrap();
+        assert_eq!(
+            regular,
+            "Done  Problem Set    Last Modified\n  0%  set (Example)  31 Dec 69 17:01 MST\n"
+        );
+        let output = student_table(&rows, true, Some(Denver)).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[2], "      0%  problem:loops (Count)");
+        assert!(lines[3].starts_with("          0%  step:4/5 (Read)"));
+        assert!(lines[4].starts_with("    -->  ---  step:5/5 (Write)  created:"));
+        let column = lines[0].find("Last Modified").unwrap();
+        assert_eq!(lines[1].find("31 Dec"), Some(column));
+        for line in &lines[3..] {
+            assert_eq!(
+                &line[column..],
+                "created:31 Dec 69 17:00 MST  modified:31 Dec 69 17:01 MST"
+            );
+        }
+    }
 
     #[test]
     fn verbose_dates_omit_missing_fields_and_round_up_elapsed_days() {
@@ -475,15 +562,21 @@ mod tests {
     }
 
     #[test]
-    fn student_assignment_report_uses_continuation_slice_for_step_position() {
-        assert_eq!(
-            problem_step_label(&AssignmentProblemProgress {
+    fn student_table_marks_unsaved_current_step_only() {
+        let key = AssignmentKey { problem_set_id: "set".into(), ..Default::default() };
+        let item = AssignmentListItem {
+            problems: vec![AssignmentProblemProgress {
+                problem_id: "loops".into(),
                 first_step_number: 4,
-                current_step_number: 5,
+                current_step_number: 4,
                 last_step_number: 6,
-                ..AssignmentProblemProgress::default()
-            }),
-            "2/3 (step 5)"
-        );
+                step_note: "Begin".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let output = student_table(&[(&key, &item)], true, None).unwrap();
+        assert_eq!(output.lines().count(), 4);
+        assert!(output.ends_with("    -->  ---  step:4/6 (Begin)  No saved work\n"));
     }
 }

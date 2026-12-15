@@ -14,9 +14,10 @@ use sha1::{Digest, Sha1};
 
 use crate::config::ServerConfig;
 use crate::curl::{CurlError, CurlPostRequest};
+use crate::daycare::Commit;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
-use crate::proto::{AssignmentKey, Commit, EventMessage};
+use crate::proto::{AssignmentKey, EventMessage};
 use crate::signatures::{encode_params, escape, hmac_sha1_base64};
 use crate::store::assignment_log_names;
 

@@ -2,9 +2,9 @@ use crate::config::{ApiTrace, AuthenticatedUser, Config, Roles, load_config, wri
 use crate::error::{CliError, Result, fail, rpc_error, transport_error};
 use crate::proto::codegrinder::code_grinder_service_client::CodeGrinderServiceClient;
 use crate::proto::codegrinder::{
-    AssignmentKey, Commit, GetAssignmentRequest, GetAssignmentResponse, GetProblemTypeRequest,
-    GetProblemTypeResponse, GetProblemTypesRequest, GetProblemTypesResponse, GetWorkspaceRequest,
-    GetWorkspaceResponse, HelloRequest, HelloResponse, ListAssignmentsRequest,
+    AssignmentDetail, AssignmentKey, GetAssignmentRequest, GetAssignmentResponse,
+    GetProblemTypeRequest, GetProblemTypeResponse, GetProblemTypesRequest, GetProblemTypesResponse,
+    GetWorkspaceRequest, GetWorkspaceResponse, HelloRequest, HelloResponse, ListAssignmentsRequest,
     ListAssignmentsResponse, ProblemSetBundle, ProblemTypeAction, RunAssignmentActionRequest,
     RunAssignmentActionResponse, RunAuthorProblemRequest, RunAuthorProblemResponse, SaveMode,
     SaveProblemSetRequest, SaveProblemSetResponse, SaveProblemTypeFilesRequest,
@@ -83,11 +83,12 @@ impl Session {
         &mut self,
         search: Vec<String>,
         include_student_context: bool,
+        detail: AssignmentDetail,
     ) -> Result<ListAssignmentsResponse> {
         call_rpc!(
             self,
             "ListAssignments",
-            ListAssignmentsRequest { search, include_student_context },
+            ListAssignmentsRequest { search, include_student_context, detail: detail as i32 },
             list_assignments
         )
     }
@@ -145,11 +146,12 @@ impl Session {
     pub async fn get_assignment(
         &mut self,
         assignment: AssignmentKey,
+        include_saved_steps: bool,
     ) -> Result<GetAssignmentResponse> {
         call_rpc!(
             self,
             "GetAssignment",
-            GetAssignmentRequest { assignment: Some(assignment) },
+            GetAssignmentRequest { assignment: Some(assignment), include_saved_steps },
             get_assignment
         )
     }
@@ -169,7 +171,7 @@ impl Session {
             GetWorkspaceRequest {
                 assignment: Some(assignment),
                 problem_id,
-                step_number,
+                step_number: Some(step_number),
                 file_state: file_state as i32,
                 include_contents,
                 include_solution_files,
@@ -193,14 +195,9 @@ impl Session {
 
     pub async fn save_workspace_commit(
         &mut self,
-        commit: Commit,
+        commit: SaveWorkspaceCommitRequest,
     ) -> Result<SaveWorkspaceCommitResponse> {
-        call_rpc!(
-            self,
-            "SaveWorkspaceCommit",
-            SaveWorkspaceCommitRequest { commit: Some(commit) },
-            save_workspace_commit
-        )
+        call_rpc!(self, "SaveWorkspaceCommit", commit, save_workspace_commit)
     }
 
     pub async fn run_assignment_action(

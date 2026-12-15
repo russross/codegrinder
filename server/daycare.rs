@@ -21,7 +21,7 @@ use crate::config::ServerConfig;
 use crate::error::{AppError, AppResult};
 use crate::files::checked_relative_path;
 use crate::logging::record;
-use crate::proto::{AssignmentKey, Commit, EventMessage, ReportCard, ReportCardResult};
+use crate::proto::{AssignmentKey, EventMessage, GradeResult, ReportCard, ReportCardResult};
 use crate::timeutil::timestamp;
 
 #[derive(Clone, Debug, Default)]
@@ -39,6 +39,30 @@ pub struct RuntimeBundle {
     pub limits: Option<RuntimeLimits>,
     pub files: BTreeMap<String, Vec<u8>>,
     pub commit: Option<Commit>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Commit {
+    pub assignment: Option<AssignmentKey>,
+    pub problem_id: String,
+    pub step: i64,
+    pub action: String,
+    pub note: String,
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub transcript: Vec<EventMessage>,
+    pub report_card: Option<ReportCard>,
+    pub score: f64,
+}
+
+impl From<Commit> for GradeResult {
+    fn from(commit: Commit) -> Self {
+        Self {
+            report_card: commit.report_card,
+            score: commit.score,
+            transcript: commit.transcript,
+            files: commit.files,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -658,7 +682,6 @@ async fn finalize_action(
         commit.transcript = transcript.events;
         commit.report_card = Some(report.clone());
         commit.score = if report.passed { 1.0 } else { score_from_report(&report, partial_credit) };
-        commit.updated_at = Some(timestamp(Utc::now()));
     }
     tx.send(Ok(ExecutionUpdate::Completed(Box::new(bundle.clone()))))
         .await
@@ -2781,7 +2804,6 @@ print('writer started')
     }
 
     fn test_runtime(mutate: impl FnOnce(&mut RuntimeBundle)) -> RuntimeBundle {
-        let now = Utc::now();
         let mut bundle = RuntimeBundle {
             user_id: "student".to_owned(),
             assignment: Some(AssignmentKey {
@@ -2814,7 +2836,6 @@ print('writer started')
                 action: "grade".to_owned(),
                 note: "grade".to_owned(),
                 files: BTreeMap::from([("answer.txt".to_owned(), b"ok".to_vec())]),
-                updated_at: Some(crate::timeutil::timestamp(now)),
                 ..Commit::default()
             }),
             ..RuntimeBundle::default()

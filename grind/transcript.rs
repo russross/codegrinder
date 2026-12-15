@@ -1,4 +1,4 @@
-use crate::proto::codegrinder::{Commit, EventMessage};
+use crate::proto::codegrinder::{EventMessage, GradeResult};
 
 pub fn dump_event(event: &EventMessage) -> String {
     match event.event.as_str() {
@@ -18,7 +18,7 @@ pub fn dump_event(event: &EventMessage) -> String {
     }
 }
 
-pub fn dump_transcript(commit: &Commit) -> String {
+pub fn dump_transcript(commit: &GradeResult) -> String {
     commit.transcript.iter().map(dump_event).collect()
 }
 
@@ -46,7 +46,7 @@ fn signal_name(signal: i32) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::{dump_event, dump_transcript};
-    use crate::proto::codegrinder::{Commit, EventMessage};
+    use crate::proto::codegrinder::{EventMessage, GradeResult};
 
     #[test]
     fn dump_event_exit_signal_and_error_format() {
@@ -70,7 +70,7 @@ mod tests {
 
     #[test]
     fn dump_transcript_preserves_order_and_raw_stream_bytes() {
-        let commit = Commit {
+        let commit = GradeResult {
             transcript: vec![
                 EventMessage {
                     event: "exec".to_string(),
@@ -83,7 +83,7 @@ mod tests {
                     ..EventMessage::default()
                 },
             ],
-            ..Commit::default()
+            ..GradeResult::default()
         };
         let text = dump_transcript(&commit);
         assert!(text.starts_with("$ python main.py\r\n"));

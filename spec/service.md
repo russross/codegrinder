@@ -6,6 +6,12 @@ The TA manages courses, assignments, canonical workspaces, grades, and LMS integ
 A signed [LTI launch](lti.md) establishes an assignment and authenticates the client. The TA supplies [scoped workspaces](assignments.md), coordinates [execution](execution.md), and records grades. Canvas delivery runs separately after the grade commits. An [author publication](authoring.md) uses the same daycare but publishes only after validation of the entire draft.
 
 
+Protocol boundaries
+-------------------
+
+Workspace saves carry assignment, problem, step, note and editable files. Internal commits remain server-side. Grading and author validation return `GradeResult` with report, score, transcript and files. Workspace responses omit grading weights. Type listings omit file contents and paths. Fetch one type for its files. Successful problem type, type file and set saves return empty acknowledgments.
+
+
 Startup and request transactions
 --------------------------------
 

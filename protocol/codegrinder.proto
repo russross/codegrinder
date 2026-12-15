@@ -28,16 +28,16 @@ message ProblemSet {
   repeated string problem_set_tags = 3;
   google.protobuf.Timestamp created_at = 4;
   google.protobuf.Timestamp updated_at = 5;
-  string continues_problem_set_id = 6;
+  optional string continues_problem_set_id = 6;
 }
 
 // ProblemSetProblem represents a problem in a problem set.
 message ProblemSetProblem {
-  string problem_set_id = 1;
+  reserved 1;
   string problem_id = 2;
-  double weight = 3;
-  int64 first_step = 4;
-  int64 last_step = 5;
+  int64 weight = 3;
+  optional int64 first_step = 4;
+  optional int64 last_step = 5;
 }
 
 // ProblemTypeAction defines parser/command and execution limits for a
@@ -91,20 +91,11 @@ message EventMessage {
   map<string, bytes> files = 8;
 }
 
-// Commit defines an attempt at solving one step of a Problem.
-message Commit {
-  int64 id = 1;
-  AssignmentKey assignment = 2;
-  string problem_id = 3;
-  int64 step = 4;
-  string action = 5;
-  string note = 6;
-  map<string, bytes> files = 7;
-  repeated EventMessage transcript = 8;
-  ReportCard report_card = 9;
-  double score = 10;
-  google.protobuf.Timestamp created_at = 11;
-  google.protobuf.Timestamp updated_at = 12;
+message GradeResult {
+  ReportCard report_card = 1;
+  double score = 2;
+  repeated EventMessage transcript = 3;
+  map<string, bytes> files = 4;
 }
 
 enum SaveMode {
@@ -122,7 +113,7 @@ message AuthorProblemStepDraft {
   int64 step_number = 1;
   string problem_type = 2;
   string note = 3;
-  double weight = 4;
+  int64 weight = 4;
   repeated AuthorFile files = 5;
   repeated AuthorFile starter_files = 6;
 }
@@ -162,13 +153,21 @@ message HelloResponse {
 message ListAssignmentsRequest {
   repeated string search = 1;
   bool include_student_context = 2;
+  AssignmentDetail detail = 3;
 }
 
-// AssignmentListItem returns assignment list data shaped for list/student commands.
-message AssignmentListProblem {
-  string problem_id = 1;
-  int64 first_step = 2;
-  int64 last_step = 3;
+enum AssignmentDetail {
+  ASSIGNMENT_DETAIL_SUMMARY = 0;
+  ASSIGNMENT_DETAIL_PROBLEMS = 1;
+  ASSIGNMENT_DETAIL_SAVED_STEPS = 2;
+}
+
+message StepProgress {
+  int64 step_number = 1;
+  string step_note = 2;
+  optional double score = 3;
+  google.protobuf.Timestamp created_at = 4;
+  google.protobuf.Timestamp updated_at = 5;
 }
 
 enum AssignmentDownloadStatus {
@@ -186,11 +185,12 @@ message AssignmentListItem {
   string course_name = 6;
   string user_name = 7;
   string user_login = 8;
-  repeated AssignmentListProblem problems = 9;
+  repeated AssignmentProblemProgress problems = 9; // PROBLEMS and SAVED_STEPS
+  repeated string problem_ids = 16; // SUMMARY only
   AssignmentDownloadStatus download_status = 10;
   string assignment_title = 11;
   double assignment_score = 12;
-  string prerequisite_problem_set_id = 13;
+  optional string prerequisite_problem_set_id = 13;
   google.protobuf.Timestamp last_activity_at = 14; // Latest saved work for student inspection.
   optional string sync_revision = 15; // Opaque owner workspace hint. Absent means check fully.
 }
@@ -260,7 +260,7 @@ message SaveProblemTypeFilesRequest {
 
 // Response for SaveProblemTypeFiles
 message SaveProblemTypeFilesResponse {
-  ProblemType problem_type = 1;
+  reserved 1;
 }
 
 // Request for SaveProblemType
@@ -272,12 +272,13 @@ message SaveProblemTypeRequest {
 
 // Response for SaveProblemType
 message SaveProblemTypeResponse {
-  repeated ProblemType problem_types = 1;
+  reserved 1;
 }
 
 // Request for GetAssignment
 message GetAssignmentRequest {
   AssignmentKey assignment = 1;
+  bool include_saved_steps = 2;
 }
 
 // AssignmentProblemProgress reports one problem's progress in the assignment.
@@ -290,6 +291,7 @@ message AssignmentProblemProgress {
   bool completed = 6;
   double problem_score = 7;
   string step_note = 8; // Note for current_step_number.
+  repeated StepProgress steps = 9; // SAVED_STEPS or include_saved_steps.
 }
 
 // Response for GetAssignment
@@ -299,7 +301,13 @@ message GetAssignmentResponse {
   string course_name = 3;
   repeated AssignmentProblemProgress problems = 4;
   AssignmentDownloadStatus download_status = 5;
-  string prerequisite_problem_set_id = 6;
+  optional string prerequisite_problem_set_id = 6;
+  optional string sync_revision = 7;
+  // Inspection fields are populated only when include_saved_steps is true.
+  optional string user_name = 8;
+  optional string user_login = 9;
+  optional double assignment_score = 10;
+  google.protobuf.Timestamp last_activity_at = 11;
 }
 
 enum WorkspaceFileState {
@@ -312,7 +320,7 @@ enum WorkspaceFileState {
 message GetWorkspaceRequest {
   AssignmentKey assignment = 1;
   string problem_id = 2;
-  int64 step_number = 3; // 0 means use the student's current step for this problem.
+  optional int64 step_number = 3; // Omit for the current step.
   WorkspaceFileState file_state = 4;
   bool include_contents = 5;
   bool include_solution_files = 6;
@@ -326,7 +334,7 @@ message GetWorkspaceResponse {
   int64 step_number = 4;
   string problem_type = 5;
   string step_note = 6;
-  double step_weight = 7;
+  reserved 7;
   repeated string actions = 8;
   map<string, bytes> system_owned_files = 9;
   map<string, bytes> student_owned_files = 10;
@@ -343,7 +351,7 @@ message SaveProblemSetRequest {
 
 // Response for SaveProblemSet
 message SaveProblemSetResponse {
-  ProblemSetBundle bundle = 1;
+  reserved 1;
 }
 
 enum CommitSaveStatus {
@@ -354,7 +362,11 @@ enum CommitSaveStatus {
 
 // Request for SaveWorkspaceCommit
 message SaveWorkspaceCommitRequest {
-  Commit commit = 1;
+  AssignmentKey assignment = 1;
+  string problem_id = 2;
+  int64 step = 3;
+  string note = 4;
+  map<string, bytes> files = 5;
 }
 
 // Response for SaveWorkspaceCommit
@@ -375,7 +387,7 @@ message RunAssignmentActionRequest {
 message AssignmentActionResult {
   CommitSaveStatus save_status = 1;
   // Present for grade actions, after the result-save transaction commits.
-  Commit grade = 2;
+  GradeResult grade = 2;
   bool locked_for_lms = 3;
 }
 
@@ -405,7 +417,7 @@ message AuthorProblemProgress {
   int64 step = 1;
   oneof response {
     EventMessage event = 2;
-    Commit validation = 3;
+    GradeResult validation = 3;
   }
 }
 

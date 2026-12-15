@@ -2,7 +2,6 @@ import { GrpcWebFetchTransport } from "@protobuf-ts/grpcweb-transport";
 import type { RpcOptions } from "@protobuf-ts/runtime-rpc";
 import {
   AssignmentDownloadStatus,
-  Commit,
   CommitSaveStatus,
   GetAssignmentRequest,
   GetWorkspaceRequest,
@@ -16,13 +15,12 @@ import type {
   AssignmentKey,
   AssignmentListItem,
   AssignmentProblemProgress,
-  Commit as CommitMessage,
+  GradeResult as WireGradeResult,
   GetAssignmentResponse,
   HelloResponse,
   AssignmentActionResult,
 } from "../generated/codegrinder.js";
 import { CodeGrinderServiceClient } from "../generated/codegrinder.client.js";
-import { Timestamp } from "../generated/google/protobuf/timestamp.js";
 import { createPrompt } from "./prompt.js";
 import {
   actionButtonLabel,
@@ -59,7 +57,7 @@ interface GradeResult extends WorkspaceSaveResult {
   lockedForLms: boolean;
   completed: boolean;
   passed: boolean;
-  commit: CommitMessage;
+  commit: WireGradeResult;
 }
 
 type SessionHandler = (sessionKey: string) => void;
@@ -73,21 +71,17 @@ type SessionState =
   | { readonly kind: "authenticated"; readonly hello: HelloResponse; readonly sessionKey: string }
   | { readonly kind: "stored"; readonly sessionKey: string };
 
-function buildCommit(problem: WorkspaceProblem, action: string, note: string): CommitMessage {
+function buildCommit(problem: WorkspaceProblem, note: string): SaveWorkspaceCommitRequest {
   const workspace = problem.workspace;
-  const now = Timestamp.fromDate(new Date());
-  return Commit.create({
+  return SaveWorkspaceCommitRequest.create({
     assignment: workspace.assignment,
     problemId: workspace.problemId,
     step: workspace.stepNumber,
-    action,
     note,
     files: Object.fromEntries(Object.entries(workspace.studentOwnedFiles).map(([path, content]) => [
       normalizeRelativePath(path),
       content,
     ])),
-    createdAt: now,
-    updatedAt: now,
   });
 }
 
@@ -215,7 +209,7 @@ class CodeGrinder {
   async #getWorkspace(
     assignment: AssignmentKey,
     problemId: string,
-    stepNumber: string,
+    stepNumber: string | undefined,
     fileState: WorkspaceFileState,
   ): Promise<WorkspaceResponse> {
     const call = await this.client.getWorkspace(
@@ -267,7 +261,7 @@ class CodeGrinder {
     const workspace = await this.#getWorkspace(
       assignment.response.assignment,
       progress.problemId,
-      "0",
+      undefined,
       WorkspaceFileState.CURRENT,
     );
     if (workspace.problemId !== progress.problemId) {
@@ -298,9 +292,7 @@ class CodeGrinder {
   ): Promise<WorkspaceSaveResult> {
     await this.#refreshProblem(problem, localFiles);
     const call = await this.client.saveWorkspaceCommit(
-      SaveWorkspaceCommitRequest.create({
-        commit: buildCommit(problem, "", "web autosave"),
-      }),
+      buildCommit(problem, "web autosave"),
       this.#authOptions(),
     );
     return {
@@ -641,7 +633,7 @@ export {
 };
 
 export type {
-  GradeResult,
+  GradeResult as WireGradeResult,
   LoadedAssignment,
   WorkspaceProblem,
   WorkspaceFiles,

@@ -9,17 +9,16 @@ use crate::daycare::run_author_problem;
 use crate::error::{CliError, Result, fail};
 use crate::files::{update_files, workspace_file_map};
 use crate::presentation::{
-    print_problem_catalog, print_student_assignment_items, print_student_assignment_report,
-    sorted_student_assignment_items,
+    print_problem_catalog, print_student_assignment_items, sorted_student_assignment_items,
 };
 use crate::proto::codegrinder::{
-    AssignmentKey, AssignmentListItem, AuthorFile, AuthorProblemAction, AuthorProblemDraft,
-    AuthorProblemStepDraft, ProblemSet, ProblemSetBundle, ProblemSetProblem,
+    AssignmentDetail, AssignmentKey, AssignmentListItem, AuthorFile, AuthorProblemAction,
+    AuthorProblemDraft, AuthorProblemStepDraft, ProblemSet, ProblemSetBundle, ProblemSetProblem,
     RunAuthorProblemRequest, SaveMode, WorkspaceFileState, run_author_problem_request,
 };
 use crate::student::resolve_student_problem;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -167,7 +166,7 @@ pub async fn command_type(
     Ok(())
 }
 
-pub async fn command_student(search: Vec<String>, trace: ApiTrace) -> Result<()> {
+pub async fn command_student(search: Vec<String>, verbose: bool, trace: ApiTrace) -> Result<()> {
     if search.is_empty() {
         let program = program_name();
         fail(format!(
@@ -175,19 +174,20 @@ pub async fn command_student(search: Vec<String>, trace: ApiTrace) -> Result<()>
         ))?;
     }
     let mut session = connect(trace).await?;
-    let response = session.list_assignments(search, true).await?;
+    let detail = if verbose { AssignmentDetail::SavedSteps } else { AssignmentDetail::Summary };
+    let response = session.list_assignments(search, true, detail).await?;
     let rows = sorted_student_assignment_items(&response.items)?;
-    let Some((&(key, item), earlier)) = rows.split_last() else {
+    let Some((&(key, _), earlier)) = rows.split_last() else {
         return fail("no assignments found matching the terms you gave");
     };
-    print_student_assignment_items(&rows);
+    print_student_assignment_items(&rows, verbose)?;
     println!();
     if earlier.first().is_some_and(|(first, _)| first.user_id != key.user_id) {
         return fail(
             "the search found assignments for more than one user\n   repeat the search with additional terms\n   to narrow the results to a single student",
         );
     }
-    download_student_assignment(&mut session, key, item).await
+    download_student_assignment(&mut session, key).await
 }
 
 pub async fn command_create(
@@ -290,6 +290,7 @@ pub async fn prepare_author_steps(
     layout: &AuthorProblemLayout,
 ) -> Result<BTreeMap<i64, PreparedAuthorStep>> {
     let mut prepared = BTreeMap::new();
+    let mut types = BTreeMap::new();
     for (index, step) in layout.config.steps.iter().enumerate() {
         let step_number = index as i64 + 1;
         let step_directory = if layout.config.single_step_layout {
@@ -301,10 +302,17 @@ pub async fn prepare_author_steps(
             fail(format!("missing step directory {}", step_directory.display()))?;
         }
         println!("refreshing problem type files for step {step_number}");
-        let response = session.get_problem_type(step.problem_type.clone()).await?;
-        let problem_type = response.problem_type.unwrap_or_default();
-        let files = workspace_file_map(&problem_type.files)?;
-        update_files(&step_directory, &files, None, true)?;
+        let files = match types.entry(step.problem_type.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let response = session.get_problem_type(step.problem_type.clone()).await?;
+                let problem_type = response
+                    .problem_type
+                    .ok_or_else(|| CliError::Message("missing problem type".into()))?;
+                entry.insert(workspace_file_map(&problem_type.files)?)
+            }
+        };
+        update_files(&step_directory, files, None, true)?;
 
         println!("running make clean for step {step_number}");
         let status = Command::new("make").arg("clean").current_dir(&step_directory).status();
@@ -410,7 +418,7 @@ pub async fn save_problem_set(session: &mut Session, path: &Path, is_update: boo
     }
     let bundle = ProblemSetBundle {
         problem_set: Some(ProblemSet {
-            problem_set_id: cfg.problem_set_id,
+            problem_set_id: cfg.problem_set_id.clone(),
             problem_set_note: cfg.note,
             problem_set_tags: cfg.tags,
             continues_problem_set_id: cfg.continues_problem_set_id,
@@ -421,21 +429,16 @@ pub async fn save_problem_set(session: &mut Session, path: &Path, is_update: boo
             .into_iter()
             .map(|problem| ProblemSetProblem {
                 problem_id: problem.problem_id,
-                weight: if problem.weight > 0.0 { problem.weight } else { 1.0 },
+                weight: problem.weight,
                 first_step: problem.first_step,
                 last_step: problem.last_step,
-                ..ProblemSetProblem::default()
             })
             .collect(),
     };
-    let response = session
+    session
         .save_problem_set(if is_update { SaveMode::Update } else { SaveMode::Create }, bundle)
         .await?;
-    let id = response
-        .bundle
-        .and_then(|bundle| bundle.problem_set)
-        .map(|pset| pset.problem_set_id)
-        .unwrap_or_default();
+    let id = cfg.problem_set_id;
     let verb = if is_update { "saved" } else { "created" };
     println!("problem set {id:?} {verb} and ready to use");
     Ok(())
@@ -451,17 +454,28 @@ pub fn active_problem_type(layout: &AuthorProblemLayout) -> Result<String> {
     }
 }
 
-async fn download_student_assignment(
-    session: &mut Session,
-    key: &AssignmentKey,
-    item: &AssignmentListItem,
-) -> Result<()> {
-    let info = session.get_assignment(key.clone()).await?;
+async fn download_student_assignment(session: &mut Session, key: &AssignmentKey) -> Result<()> {
+    let info = session.get_assignment(key.clone(), true).await?;
+    let (Some(user_name), Some(user_login), Some(assignment_score)) =
+        (info.user_name.as_ref(), info.user_login.as_ref(), info.assignment_score)
+    else {
+        return fail("server did not return requested student inspection details");
+    };
     let root = tempdir_in("/tmp")?;
     let root_dir = root.path().to_path_buf();
     let change_to = download_assignment_to_root(session, &info, &root_dir).await?;
     let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-    print_student_assignment_report(key, item, &info);
+    let selected = AssignmentListItem {
+        user_name: user_name.clone(),
+        user_login: user_login.clone(),
+        assignment_score,
+        course_name: info.course_name,
+        problem_set_note: info.problem_set_note,
+        problems: info.problems,
+        last_activity_at: info.last_activity_at,
+        ..Default::default()
+    };
+    print_student_assignment_items(&[(key, &selected)], true)?;
     println!("\nExit the shell when finished.");
     io::stdout().flush()?;
     let status = Command::new(shell).current_dir(change_to).status()?;

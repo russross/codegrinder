@@ -4,7 +4,7 @@ Problem authoring, catalog publication, and type administration
 Configuration and step material
 -------------------------------
 
-A `problem.cfg` has a `[problem]` section with `unique`, `note`, optional repeated `tag` and `option` keys, and an optional common `type`. An implicit single step uses the problem directory and note. Explicit `[step "N"]` sections start at one with no gaps. Each names a step directory and supplies a note, optional weight (default one), and a type if the problem does not specify a common one. Specify types at one level. A set configuration uses `[problemset]` with `unique`, `note`, optional repeated `tag` and optional `continues`, and `[problem "ID"]` sections with optional `weight` and `steps`. Stored weights must be positive integers.
+A `problem.cfg` has a `[problem]` section with `unique`, `note`, optional repeated `tag` and `option` keys, and an optional common `type`. An implicit single step uses the problem directory and note. Explicit `[step "N"]` sections start at one with no gaps. Each names a step directory and supplies a note, optional weight (default one), and a type if the problem does not specify a common one. Specify types at one level. A set configuration uses `[problemset]` with `unique`, `note`, optional repeated `tag` and optional `continues`, and `[problem "ID"]` sections with optional `weight` and `steps`. Parse weights as positive integers and validate them on the server. Omit both slice bounds for whole problems and omit the continuation ID when absent. Membership inherits its set ID from the enclosing set. Fetch canonical files once per distinct type during each problem preparation.
 
 A problem set is the LMS-visible unit. Authors can bundle complete problems with weights or assign an inclusive step range of one problem. A slice starting after step one must continue a slice of the same problem ending at the preceding step. Assignment reads use the [set’s scope and continuation](assignments.md).
 
@@ -40,7 +40,7 @@ Retain prepared regular, starter and solution files in memory. Validate steps in
 `grind type`
 ------------
 
-*   `grind type --list` lists problem types and their actions by calling `GetProblemTypes`.
+*   `grind type --list` lists problem types and their actions without files by calling `GetProblemTypes`.
 *   For `--list`, extra type names or `--remove` are ignored with a warning; listing must not write local files.
 *   `grind type TYPE` downloads canonical files for one problem type by calling `GetProblemType(TYPE)` and writing those files into the current directory.
 *   `grind type` without a type name must resolve the nearest author `problem.cfg`, determine the active step's configured problem type, and write canonical type files into that step directory. In multi-step layouts it must be run from a step directory.

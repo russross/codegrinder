@@ -12,20 +12,18 @@ use crate::files::{
     workspace_official_paths,
 };
 use crate::proto::codegrinder::{
-    AssignmentKey, Commit, CommitSaveStatus, GetWorkspaceResponse, RunAssignmentActionRequest,
-    SaveWorkspaceCommitResponse, WorkspaceFileState,
+    AssignmentKey, CommitSaveStatus, GetWorkspaceResponse, RunAssignmentActionRequest,
+    SaveWorkspaceCommitRequest, SaveWorkspaceCommitResponse, WorkspaceFileState,
 };
 use crate::transcript::dump_transcript;
-use prost_types::Timestamp;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
 pub struct StudentCommandContext {
     pub workspace: GetWorkspaceResponse,
-    pub commit: Commit,
+    pub commit: SaveWorkspaceCommitRequest,
     pub dotfile: DotFile,
     pub problem_info: ProblemInfo,
     pub problem_dir: PathBuf,
@@ -48,7 +46,7 @@ impl StudentCommandContext {
 pub async fn sync_problem(
     dir: &Path,
     workspace: GetWorkspaceResponse,
-    save: impl AsyncFnOnce(Commit) -> Result<SaveWorkspaceCommitResponse>,
+    save: impl AsyncFnOnce(SaveWorkspaceCommitRequest) -> Result<SaveWorkspaceCommitResponse>,
 ) -> Result<(String, BTreeSet<String>, BTreeSet<String>)> {
     let official = workspace_official_paths(&workspace)?;
     for name in &official {
@@ -116,7 +114,7 @@ pub async fn command_grade(extra: Vec<String>, trace: ApiTrace) -> Result<()> {
     let passed = commit_passed(saved_commit);
     student.record(&session, Event::Grade(passed));
     if passed {
-        println!("step {} passed", saved_commit.step);
+        println!("step {} passed", student.workspace.step_number);
         if student.workspace.step_number >= student.workspace.last_step_number {
             println!("you have completed all steps for this problem");
             if saved.save_status == CommitSaveStatus::Saved as i32
@@ -164,7 +162,7 @@ pub async fn command_grade(extra: Vec<String>, trace: ApiTrace) -> Result<()> {
             );
         }
     } else {
-        println!("  solution for step {} failed", saved_commit.step);
+        println!("  solution for step {} failed", student.workspace.step_number);
         if let Some(report_card) = &saved_commit.report_card {
             println!("  ReportCard: {}", report_card.note);
         }
@@ -360,7 +358,7 @@ pub fn build_commit_from_disk(
     assignment: AssignmentKey,
     problem_id: &str,
     step_number: i64,
-) -> Result<Commit> {
+) -> Result<SaveWorkspaceCommitRequest> {
     let mut files = BTreeMap::new();
     let mut missing = Vec::new();
     for name in student_owned_paths {
@@ -382,16 +380,12 @@ pub fn build_commit_from_disk(
         lines.push("all expected files must be present".to_string());
         fail(lines.join("\n"))?;
     }
-    let now = timestamp_now()?;
-    Ok(Commit {
-        id: 0,
+    Ok(SaveWorkspaceCommitRequest {
         assignment: Some(assignment),
         problem_id: problem_id.to_string(),
         step: step_number,
         files,
-        created_at: Some(now),
-        updated_at: Some(now),
-        ..Commit::default()
+        ..SaveWorkspaceCommitRequest::default()
     })
 }
 
@@ -435,13 +429,6 @@ fn update_dotfile_problem(dotfile: &mut DotFile, info: &ProblemInfo) {
     }
 }
 
-fn timestamp_now() -> Result<Timestamp> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| crate::error::CliError::Message(error.to_string()))?;
-    Ok(Timestamp { seconds: now.as_secs() as i64, nanos: now.subsec_nanos() as i32 })
-}
-
 async fn connect(trace: ApiTrace) -> Result<Session> {
     let mut config = load_config()?;
     config.trace = trace;
@@ -478,7 +465,6 @@ mod tests {
             assert_eq!(commit.files["b"], [4]);
             assert_eq!(commit.files.len(), 2);
             assert_eq!(commit.note, "grind sync");
-            assert!(commit.action.is_empty());
             Ok(SaveWorkspaceCommitResponse {
                 save_status: CommitSaveStatus::Saved as i32,
                 ..Default::default()

@@ -11,7 +11,7 @@ use crate::presentation::{
     print_assignment_details, print_assignment_row, sorted_assignment_items,
 };
 use crate::proto::codegrinder::{
-    AssignmentDownloadStatus, AssignmentKey, AssignmentListItem, AssignmentProblemProgress,
+    AssignmentDetail, AssignmentDownloadStatus, AssignmentKey, AssignmentProblemProgress,
     GetAssignmentResponse, WorkspaceFileState,
 };
 use crate::student::sync_problem;
@@ -28,7 +28,14 @@ pub async fn command_list(all: bool, verbose: bool, trace: ApiTrace) -> Result<(
     let mut config = load_config()?;
     config.trace = trace;
     let mut session = Session::connect(config, trace).await?;
-    let items = session.list_assignments(Vec::new(), false).await?.items;
+    let items = session
+        .list_assignments(
+            Vec::new(),
+            false,
+            if verbose { AssignmentDetail::Problems } else { AssignmentDetail::Summary },
+        )
+        .await?
+        .items;
     if items.is_empty() {
         fail(
             "no assignments found\nyou must start each assignment through Canvas before you can access it here",
@@ -52,8 +59,7 @@ pub async fn command_list(all: bool, verbose: bool, trace: ApiTrace) -> Result<(
         for &(key, item) in course {
             print_assignment_row(key, item, width, zone);
             if verbose {
-                let info = session.get_assignment(key.clone()).await?;
-                print_assignment_details(item, &info.problems, zone, now);
+                print_assignment_details(item, &item.problems, zone, now);
             }
         }
     }
@@ -66,7 +72,9 @@ pub async fn command_sync(all: bool, verbose: bool, trace: ApiTrace) -> Result<(
     config.trace = trace;
     let mut session = Session::connect(config, trace).await?;
     let root_dir = session.config.workspace_root.clone();
-    let items = sorted_assignment_items(session.list_assignments(Vec::new(), false).await?.items);
+    let items = sorted_assignment_items(
+        session.list_assignments(Vec::new(), false, AssignmentDetail::Summary).await?.items,
+    );
     for item in &items {
         let Some(assignment) = item.assignment.clone() else {
             continue;
@@ -87,7 +95,7 @@ pub async fn command_sync(all: bool, verbose: bool, trace: ApiTrace) -> Result<(
                 );
                 eprintln!(
                     "warning: assignment {label} is waiting for {}; skipping",
-                    item.prerequisite_problem_set_id
+                    item.prerequisite_problem_set_id.as_deref().unwrap_or("prerequisite")
                 );
                 continue;
             }
@@ -113,7 +121,7 @@ pub async fn command_sync(all: bool, verbose: bool, trace: ApiTrace) -> Result<(
             }
             continue;
         }
-        let info = session.get_assignment(assignment).await?;
+        let info = session.get_assignment(assignment, false).await?;
         if !target_dir.try_exists()? {
             let downloaded =
                 download_assignment_summary(&mut session, &info, &target_dir, &pretty_full).await?;
@@ -132,10 +140,10 @@ pub async fn command_sync(all: bool, verbose: bool, trace: ApiTrace) -> Result<(
                     Event::Download(&target_dir),
                 );
             }
-            sync_cache::remember(&target_dir, item.sync_revision.as_deref(), None)?;
+            sync_cache::remember(&target_dir, info.sync_revision.as_deref(), None)?;
             continue;
         }
-        sync_existing(&mut session, item, &target_dir, &info, verbose).await?;
+        sync_existing(&mut session, &target_dir, &info, verbose).await?;
     }
     check_workspace(&root_dir, &items, &session.user.user_id);
     Ok(())
@@ -146,31 +154,25 @@ pub async fn sync_completed(session: &mut Session, dot: &DotFile) -> Result<()> 
     if key.user_id != session.user.user_id {
         return Ok(());
     }
-    let info = session.get_assignment(key.clone()).await?;
+    let info = session.get_assignment(key.clone(), false).await?;
     validate_assignment_summary(&info)?;
     if !info.problems.iter().all(|p| p.completed) {
         return Ok(());
     }
     println!("you have completed this assignment");
-    let items = session.list_assignments(vec![key.problem_set_id.clone()], false).await?.items;
-    let Some(item) = items.iter().find(|i| {
-        i.assignment.as_ref() == Some(&key)
-            && i.download_status() == AssignmentDownloadStatus::Available
-    }) else {
+    if info.download_status() != AssignmentDownloadStatus::Available {
         return fail("assignment unavailable for sync");
     };
-    sync_existing(session, item, dot.path.parent().expect("assignment directory"), &info, false)
-        .await
+    sync_existing(session, dot.path.parent().expect("assignment directory"), &info, false).await
 }
 
 async fn sync_existing(
     session: &mut Session,
-    item: &AssignmentListItem,
     target_dir: &Path,
     info: &GetAssignmentResponse,
     verbose: bool,
 ) -> Result<()> {
-    if let Some(warning) = existing_assignment_warning(item, target_dir, info) {
+    if let Some(warning) = existing_assignment_warning(target_dir, info) {
         eprintln!("{warning}");
         return Ok(());
     }
@@ -214,7 +216,7 @@ async fn sync_existing(
     }
 
     if complete {
-        sync_cache::remember(target_dir, item.sync_revision.as_deref(), Some(started))?;
+        sync_cache::remember(target_dir, info.sync_revision.as_deref(), Some(started))?;
         if verbose && !changed {
             println!("{}: unchanged", abbreviate_home(target_dir));
         }
@@ -341,13 +343,9 @@ fn validate_assignment_summary(info: &GetAssignmentResponse) -> Result<&Assignme
     Ok(assignment)
 }
 
-fn existing_assignment_warning(
-    item: &AssignmentListItem,
-    target_dir: &Path,
-    info: &GetAssignmentResponse,
-) -> Option<String> {
-    let assignment = item.assignment.as_ref()?;
-    let label = assignment_label(&item.course_name, &assignment.problem_set_id);
+fn existing_assignment_warning(target_dir: &Path, info: &GetAssignmentResponse) -> Option<String> {
+    let assignment = info.assignment.as_ref()?;
+    let label = assignment_label(&info.course_name, &assignment.problem_set_id);
     let dotfile_path = target_dir.join(".grind");
     if !dotfile_path.exists() {
         return Some(format!(

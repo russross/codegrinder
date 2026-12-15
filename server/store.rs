@@ -8,9 +8,9 @@ use crate::error::{AppError, AppResult};
 use crate::files::split_system_and_student;
 use crate::proto;
 use crate::proto::{
-    AssignmentDownloadStatus, AssignmentKey, AssignmentListItem, AssignmentListProblem,
+    AssignmentDetail, AssignmentDownloadStatus, AssignmentKey, AssignmentListItem,
     AssignmentProblemProgress, GetAssignmentResponse, GetWorkspaceResponse, ProblemCatalogProblem,
-    ProblemCatalogSet, ProblemCatalogStep, ProblemType, ProblemTypeAction,
+    ProblemCatalogSet, ProblemCatalogStep, ProblemType, ProblemTypeAction, StepProgress,
 };
 use crate::timeutil::timestamp_opt;
 
@@ -69,23 +69,24 @@ fn user_from_row(row: &Row<'_>) -> rusqlite::Result<UserRow> {
     })
 }
 
+const LAST_ACTIVITY_SQL: &str = "(SELECT commit_updated_at FROM commits
+              WHERE commits.user_id = accessible_assignment_fields.assignment_user_id
+                AND commits.course_id = accessible_assignment_fields.course_id
+                AND commits.problem_set_id = accessible_assignment_fields.problem_set_id
+              ORDER BY julianday(commit_updated_at) DESC, commit_updated_at DESC
+              LIMIT 1)";
+
 pub fn list_assignments(
     conn: &Connection,
     current_user: &UserRow,
     search: &[String],
     include_student_context: bool,
+    detail: AssignmentDetail,
     ip_allowed: bool,
 ) -> AppResult<Vec<AssignmentListItem>> {
     let mut sql = String::from("SELECT accessible_assignment_fields.*, ");
     if include_student_context {
-        sql.push_str(
-            "(SELECT commit_updated_at FROM commits
-              WHERE commits.user_id = accessible_assignment_fields.assignment_user_id
-                AND commits.course_id = accessible_assignment_fields.course_id
-                AND commits.problem_set_id = accessible_assignment_fields.problem_set_id
-              ORDER BY julianday(commit_updated_at) DESC, commit_updated_at DESC
-              LIMIT 1)",
-        );
+        sql.push_str(LAST_ACTIVITY_SQL);
     } else {
         sql.push_str("NULL");
     }
@@ -119,12 +120,11 @@ pub fn list_assignments(
             user_name: row.get("user_name")?,
             user_login: row.get("user_login")?,
             problems: Vec::new(),
+            problem_ids: Vec::new(),
             download_status: row.get::<_, i32>("download_status")?,
             assignment_title: row.get("assignment_title")?,
             assignment_score: row.get("assignment_score")?,
-            prerequisite_problem_set_id: row
-                .get::<_, Option<String>>("prerequisite_problem_set_id")?
-                .unwrap_or_default(),
+            prerequisite_problem_set_id: row.get("prerequisite_problem_set_id")?,
             sync_revision: None,
             last_activity_at: timestamp_opt(row.get("last_activity_at")?).map_err(to_sql_err)?,
         })
@@ -149,7 +149,19 @@ pub fn list_assignments(
                 "assignment list item missing assignment key".to_owned(),
             ));
         };
-        item.problems = list_assignment_problems(conn, &key.problem_set_id)?;
+        match detail {
+            AssignmentDetail::Summary => {
+                item.problem_ids = conn.prepare(
+                    "SELECT problem_id FROM problem_set_problems WHERE problem_set_id = ? ORDER BY problem_id",
+                )?.query_map(params![key.problem_set_id], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            }
+            AssignmentDetail::Problems | AssignmentDetail::SavedSteps => {
+                item.problems = problem_progress(conn, key)?;
+                if detail == AssignmentDetail::SavedSteps {
+                    load_saved_steps(conn, key, &mut item.problems)?;
+                }
+            }
+        }
         if !include_student_context {
             item.sync_revision = Some(sync_revision(&mut revision, key)?);
         }
@@ -182,29 +194,43 @@ fn sync_revision(stmt: &mut Statement<'_>, key: &AssignmentKey) -> AppResult<Str
     Ok(hex::encode(hash.finalize()))
 }
 
-fn list_assignment_problems(
+fn load_saved_steps(
     conn: &Connection,
-    problem_set_id: &str,
-) -> AppResult<Vec<AssignmentListProblem>> {
-    let mut stmt = conn.prepare(
-        "SELECT problem_id, COALESCE(first_step, 0), COALESCE(last_step, 0) FROM problem_set_problems WHERE problem_set_id = ? ORDER BY problem_id",
+    key: &AssignmentKey,
+    problems: &mut [AssignmentProblemProgress],
+) -> AppResult<()> {
+    let mut steps = conn.prepare(
+        "SELECT step_number, step_note,
+                CASE WHEN json_type(report_card) = 'object' THEN score END,
+                commit_created_at, commit_updated_at
+         FROM commits NATURAL JOIN problem_set_step_scope
+         WHERE user_id = ? AND course_id = ? AND problem_set_id = ? AND problem_id = ?
+         ORDER BY step_number",
     )?;
-    Ok(stmt
-        .query_map(params![problem_set_id], |row| {
-            Ok(AssignmentListProblem {
-                problem_id: row.get(0)?,
-                first_step: row.get(1)?,
-                last_step: row.get(2)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?)
+    for problem in problems {
+        problem.steps = steps
+            .query_map(
+                params![key.user_id, key.course_id, key.problem_set_id, problem.problem_id],
+                |step| {
+                    Ok(StepProgress {
+                        step_number: step.get(0)?,
+                        step_note: step.get(1)?,
+                        score: step.get(2)?,
+                        created_at: timestamp_opt(step.get(3)?).map_err(to_sql_err)?,
+                        updated_at: timestamp_opt(step.get(4)?).map_err(to_sql_err)?,
+                    })
+                },
+            )?
+            .collect::<Result<_, _>>()?;
+    }
+    Ok(())
 }
 
 struct AssignmentAccess {
     problem_set_note: String,
     course_name: String,
     download_status: AssignmentDownloadStatus,
-    prerequisite_problem_set_id: String,
+    prerequisite_problem_set_id: Option<String>,
     is_course_instructor: bool,
 }
 
@@ -233,7 +259,7 @@ fn assignment_access(
                     row.get::<_, String>("course_name")?,
                     row.get::<_, i32>("download_status")?,
                     row.get::<_, i64>("restricted")? != 0,
-                    row.get::<_, Option<String>>("prerequisite_problem_set_id")?.unwrap_or_default(),
+                    row.get("prerequisite_problem_set_id")?,
                     row.get::<_, i64>("is_course_instructor")? != 0,
                 ))
             },
@@ -260,8 +286,57 @@ pub fn get_assignment(
     current_user: &UserRow,
     key: &AssignmentKey,
     ip_allowed: bool,
+    include_saved_steps: bool,
 ) -> AppResult<GetAssignmentResponse> {
     let access = assignment_access(conn, current_user, key, ip_allowed)?;
+    let problems = problem_progress(conn, key)?;
+    let sync_revision = if current_user.user_id == key.user_id {
+        Some(sync_revision(&mut conn.prepare(SYNC_REVISION_SQL)?, key)?)
+    } else {
+        None
+    };
+    let mut response = GetAssignmentResponse {
+        assignment: Some(key.clone()),
+        problem_set_note: access.problem_set_note,
+        course_name: access.course_name,
+        problems,
+        sync_revision,
+        download_status: access.download_status as i32,
+        prerequisite_problem_set_id: access.prerequisite_problem_set_id,
+        ..Default::default()
+    };
+    if include_saved_steps {
+        load_saved_steps(conn, key, &mut response.problems)?;
+        let sql = format!(
+            "SELECT user_name, user_login, assignment_score, {LAST_ACTIVITY_SQL}
+             FROM accessible_assignment_fields
+             WHERE viewer_user_id = ? AND assignment_user_id = ? AND course_id = ? AND problem_set_id = ?"
+        );
+        (
+            response.user_name,
+            response.user_login,
+            response.assignment_score,
+            response.last_activity_at,
+        ) = conn.query_row(
+            &sql,
+            params![current_user.user_id, key.user_id, key.course_id, key.problem_set_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    timestamp_opt(row.get(3)?).map_err(to_sql_err)?,
+                ))
+            },
+        )?;
+    }
+    Ok(response)
+}
+
+fn problem_progress(
+    conn: &Connection,
+    key: &AssignmentKey,
+) -> AppResult<Vec<AssignmentProblemProgress>> {
     // Assignment summaries include progress for every problem in the set.
     let mut stmt = conn.prepare(
         "SELECT progress.problem_id, progress.problem_note, progress.current_step_number,
@@ -285,17 +360,11 @@ pub fn get_assignment(
                 completed: row.get(5)?,
                 problem_score: row.get(6)?,
                 step_note: row.get(7)?,
+                steps: Vec::new(),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(GetAssignmentResponse {
-        assignment: Some(key.clone()),
-        problem_set_note: access.problem_set_note,
-        course_name: access.course_name,
-        problems,
-        download_status: access.download_status as i32,
-        prerequisite_problem_set_id: access.prerequisite_problem_set_id,
-    })
+    Ok(problems)
 }
 
 pub fn list_problem_types(conn: &Connection) -> AppResult<Vec<ProblemType>> {
@@ -308,7 +377,7 @@ pub fn list_problem_types(conn: &Connection) -> AppResult<Vec<ProblemType>> {
             Ok(ProblemType {
                 problem_type: problem_type.clone(),
                 container,
-                files: load_problem_type_files(conn, &problem_type)?,
+                files: BTreeMap::new(),
                 actions: load_problem_type_actions(conn, &problem_type)?,
             })
         })
@@ -388,7 +457,7 @@ pub fn get_workspace(
     // Resolve implicit steps using only this problem's view-owned progress.
     let context = conn
         .query_row(
-            "SELECT problem_note, problem_type, step_note, step_weight, first_step_number, last_step_number, step_number FROM workspace_step_context WHERE user_id = ?1 AND course_id = ?2 AND problem_set_id = ?3 AND problem_id = ?4 AND step_number = CASE WHEN ?5 > 0 THEN ?5 ELSE current_step_number END",
+            "SELECT problem_note, problem_type, step_note, first_step_number, last_step_number, step_number FROM workspace_step_context WHERE user_id = ?1 AND course_id = ?2 AND problem_set_id = ?3 AND problem_id = ?4 AND step_number = COALESCE(?5, current_step_number)",
             params![
                 query.key.user_id,
                 query.key.course_id,
@@ -401,7 +470,6 @@ pub fn get_workspace(
                     row.get::<_, String>("problem_note")?,
                     row.get::<_, String>("problem_type")?,
                     row.get::<_, String>("step_note")?,
-                    row.get::<_, i64>("step_weight")?,
                     row.get::<_, i64>("first_step_number")?,
                     row.get::<_, i64>("last_step_number")?,
                     row.get::<_, i64>("step_number")?,
@@ -410,7 +478,7 @@ pub fn get_workspace(
         )
         .optional()?
         .ok_or_else(|| AppError::NotFound("workspace step not found".to_owned()))?;
-    let step = context.6;
+    let step = context.5;
     let mut regular_files = load_step_files(conn, &query.problem_id, step, "regular", true)?;
     let starter_files = load_step_files(conn, &query.problem_id, step, "starter", true)?;
     let student_files = if query.file_state == proto::WorkspaceFileState::Current as i32 {
@@ -441,7 +509,6 @@ pub fn get_workspace(
         step_number: step,
         problem_type: context.1,
         step_note: context.2,
-        step_weight: context.3 as f64,
         actions: problem_type.actions.keys().cloned().collect(),
         system_owned_files,
         student_owned_files,
@@ -450,8 +517,8 @@ pub fn get_workspace(
         } else {
             BTreeMap::new()
         },
-        first_step_number: context.4,
-        last_step_number: context.5,
+        first_step_number: context.3,
+        last_step_number: context.4,
     })
 }
 
@@ -528,7 +595,7 @@ fn commit_files_if_commit_exists(
 pub struct WorkspaceQuery {
     pub key: AssignmentKey,
     pub problem_id: String,
-    pub requested_step: i64,
+    pub requested_step: Option<i64>,
     pub file_state: i32,
     pub include_contents: bool,
     pub include_solution_files: bool,
@@ -680,10 +747,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::daycare::RuntimeBundle;
+    use crate::daycare::{Commit, RuntimeBundle};
     use crate::db::open_test_connection;
     use crate::mutations::{save_local_grade, save_problem_type, save_problem_type_files};
-    use crate::proto::{Commit, CommitSaveStatus, ReportCard, WorkspaceFileState};
+    use crate::proto::{CommitSaveStatus, ReportCard, WorkspaceFileState};
     use crate::timeutil::db_time;
     use chrono::{Duration, Utc};
 
@@ -699,7 +766,8 @@ mod tests {
         let student = user(&conn, "student");
         let teacher = user(&conn, "teacher");
 
-        let student_items = list_assignments(&conn, &student, &[], false, true).unwrap();
+        let student_items =
+            list_assignments(&conn, &student, &[], false, AssignmentDetail::Summary, true).unwrap();
         let status = status_by_problem_set(&student_items);
         assert_eq!(
             status["future"],
@@ -715,7 +783,7 @@ mod tests {
                 WorkspaceQuery {
                     key: key("student", "future"),
                     problem_id: "p1".to_owned(),
-                    requested_step: 0,
+                    requested_step: None,
                     file_state: WorkspaceFileState::Current as i32,
                     include_contents: true,
                     include_solution_files: false,
@@ -731,7 +799,7 @@ mod tests {
                 WorkspaceQuery {
                     key: key("student", "locked"),
                     problem_id: "p1".to_owned(),
-                    requested_step: 0,
+                    requested_step: None,
                     file_state: WorkspaceFileState::Current as i32,
                     include_contents: true,
                     include_solution_files: false,
@@ -741,14 +809,15 @@ mod tests {
             .is_ok()
         );
 
-        let instructor_items = list_assignments(&conn, &teacher, &[], true, true).unwrap();
+        let instructor_items =
+            list_assignments(&conn, &teacher, &[], true, AssignmentDetail::Summary, true).unwrap();
         let instructor_status = status_by_problem_set(&instructor_items);
         assert_eq!(instructor_status["future"], AssignmentDownloadStatus::Available as i32);
         assert_eq!(instructor_status["slice2"], AssignmentDownloadStatus::Available as i32);
     }
 
     #[test]
-    fn workspace_resolves_current_step_and_preserves_explicit_step_scope() {
+    fn protocol_workspace_resolves_current_step_and_preserves_explicit_step_scope() {
         let dir = tempfile::tempdir().unwrap();
         let conn = open_test_connection(&dir.path().join("db.sqlite")).unwrap();
         seed_store_fixture(&conn);
@@ -757,7 +826,7 @@ mod tests {
         let query = WorkspaceQuery {
             key: key("student", "base"),
             problem_id: "p1".to_owned(),
-            requested_step: 0,
+            requested_step: None,
             file_state: WorkspaceFileState::Current as i32,
             include_contents: true,
             include_solution_files: false,
@@ -776,7 +845,12 @@ mod tests {
         }
         assert_eq!(get_workspace(&conn, &student, query.clone()).unwrap().step_number, 3);
         let mut explicit = query.clone();
-        explicit.requested_step = 1;
+        explicit.requested_step = Some(0);
+        assert!(matches!(
+            get_workspace(&conn, &student, explicit.clone()),
+            Err(AppError::NotFound(_))
+        ));
+        explicit.requested_step = Some(1);
         assert_eq!(get_workspace(&conn, &student, explicit).unwrap().step_number, 1);
 
         // Slice reads resolve their own bounds and reject steps outside that scope.
@@ -788,7 +862,7 @@ mod tests {
             (workspace.step_number, workspace.first_step_number, workspace.last_step_number),
             (1, 1, 1)
         );
-        slice.requested_step = 2;
+        slice.requested_step = Some(2);
         assert!(matches!(get_workspace(&conn, &student, slice), Err(AppError::NotFound(_))));
     }
 
@@ -808,7 +882,7 @@ mod tests {
             WorkspaceQuery {
                 key: key("student", "base"),
                 problem_id: "p1".to_owned(),
-                requested_step: 2,
+                requested_step: Some(2),
                 file_state: WorkspaceFileState::Current as i32,
                 include_contents: false,
                 include_solution_files: false,
@@ -845,7 +919,7 @@ mod tests {
             WorkspaceQuery {
                 key: key("student", "base"),
                 problem_id: "p1".to_owned(),
-                requested_step: 1,
+                requested_step: Some(1),
                 file_state: WorkspaceFileState::Current as i32,
                 include_contents: true,
                 include_solution_files: true,
@@ -860,7 +934,7 @@ mod tests {
             WorkspaceQuery {
                 key: key("student", "base"),
                 problem_id: "p1".to_owned(),
-                requested_step: 1,
+                requested_step: Some(1),
                 file_state: WorkspaceFileState::Current as i32,
                 include_contents: false,
                 include_solution_files: true,
@@ -885,18 +959,43 @@ mod tests {
 
         let student = user(&conn, "student");
         assert!(
-            list_assignments(&conn, &student, &["Base".to_owned()], false, false)
-                .unwrap()
-                .is_empty()
+            list_assignments(
+                &conn,
+                &student,
+                &["Base".to_owned()],
+                false,
+                AssignmentDetail::Summary,
+                false
+            )
+            .unwrap()
+            .is_empty()
         );
         assert_eq!(
-            list_assignments(&conn, &student, &["Base".to_owned()], false, true).unwrap().len(),
+            list_assignments(
+                &conn,
+                &student,
+                &["Base".to_owned()],
+                false,
+                AssignmentDetail::Summary,
+                true
+            )
+            .unwrap()
+            .len(),
             1
         );
 
         let teacher = user(&conn, "teacher");
         assert_eq!(
-            list_assignments(&conn, &teacher, &["Base".to_owned()], true, false).unwrap().len(),
+            list_assignments(
+                &conn,
+                &teacher,
+                &["Base".to_owned()],
+                true,
+                AssignmentDetail::Summary,
+                false
+            )
+            .unwrap()
+            .len(),
             1
         );
 
@@ -929,7 +1028,16 @@ mod tests {
         let cross = user(&conn, "cross");
         assert!(cross.instructor);
         assert!(
-            list_assignments(&conn, &cross, &["Base".to_owned()], false, false).unwrap().is_empty()
+            list_assignments(
+                &conn,
+                &cross,
+                &["Base".to_owned()],
+                false,
+                AssignmentDetail::Summary,
+                false
+            )
+            .unwrap()
+            .is_empty()
         );
     }
 
@@ -947,7 +1055,7 @@ mod tests {
             WorkspaceQuery {
                 key: key("student", "base"),
                 problem_id: "p1".to_owned(),
-                requested_step: 2,
+                requested_step: Some(2),
                 file_state: WorkspaceFileState::StepStart as i32,
                 include_contents: true,
                 include_solution_files: false,
@@ -964,7 +1072,7 @@ mod tests {
             WorkspaceQuery {
                 key: key("student", "base"),
                 problem_id: "p1".to_owned(),
-                requested_step: 2,
+                requested_step: Some(2),
                 file_state: WorkspaceFileState::StepStart as i32,
                 include_contents: true,
                 include_solution_files: false,
@@ -1008,7 +1116,7 @@ mod tests {
                 WorkspaceQuery {
                     key: key("teacher", "slice3"),
                     problem_id: "p1".to_owned(),
-                    requested_step: 0,
+                    requested_step: None,
                     file_state,
                     include_contents: true,
                     include_solution_files: false,
@@ -1084,7 +1192,7 @@ mod tests {
             WorkspaceQuery {
                 key: key("student", "slice2"),
                 problem_id: "p1".to_owned(),
-                requested_step: 2,
+                requested_step: Some(2),
                 file_state: WorkspaceFileState::StepStart as i32,
                 include_contents: true,
                 include_solution_files: false,
@@ -1100,7 +1208,7 @@ mod tests {
             WorkspaceQuery {
                 key: key("student", "slice2"),
                 problem_id: "p1".to_owned(),
-                requested_step: 0,
+                requested_step: None,
                 file_state: WorkspaceFileState::Current as i32,
                 include_contents: true,
                 include_solution_files: false,
@@ -1123,29 +1231,44 @@ mod tests {
         insert_commit(&conn, "student", "slice1", 1, true, &[("answer.txt", b"passed")]);
         let student = user(&conn, "student");
 
-        let full = get_assignment(&conn, &student, &key("student", "base"), true).unwrap();
+        let full = get_assignment(&conn, &student, &key("student", "base"), true, false).unwrap();
         assert_eq!(full.problems[0].current_step_number, 2);
         assert!(full.problems[0].last_step_number > full.problems[0].first_step_number);
         assert!(!full.problems[0].completed);
         assert_eq!(full.problems[0].step_note, "Step");
-        let full_score = list_assignments(&conn, &student, &["Base".to_owned()], false, true)
-            .unwrap()
-            .pop()
-            .unwrap()
-            .assignment_score;
+        let full_score = list_assignments(
+            &conn,
+            &student,
+            &["Base".to_owned()],
+            false,
+            AssignmentDetail::Summary,
+            true,
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .assignment_score;
         assert_eq!(full_score, 0.35);
         assert_eq!(full.problems[0].problem_score, full_score);
 
-        let slice = get_assignment(&conn, &student, &key("student", "slice1"), true).unwrap();
+        let slice =
+            get_assignment(&conn, &student, &key("student", "slice1"), true, false).unwrap();
         assert_eq!(slice.problems[0].first_step_number, 1);
         assert_eq!(slice.problems[0].last_step_number, 1);
         assert_eq!(slice.problems[0].current_step_number, 1);
         assert!(slice.problems[0].completed);
-        let slice_score = list_assignments(&conn, &student, &["Slice One".to_owned()], false, true)
-            .unwrap()
-            .pop()
-            .unwrap()
-            .assignment_score;
+        let slice_score = list_assignments(
+            &conn,
+            &student,
+            &["Slice One".to_owned()],
+            false,
+            AssignmentDetail::Summary,
+            true,
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .assignment_score;
         assert_eq!(slice_score, 1.0);
         assert_eq!(slice.problems[0].problem_score, slice_score);
     }
@@ -1157,11 +1280,18 @@ mod tests {
         seed_store_fixture(&conn);
         insert_assignment(&conn, "student", "base", None, None);
         let revision = || {
-            list_assignments(&conn, &user(&conn, "student"), &[], false, true)
-                .unwrap()
-                .remove(0)
-                .sync_revision
-                .unwrap()
+            list_assignments(
+                &conn,
+                &user(&conn, "student"),
+                &[],
+                false,
+                AssignmentDetail::Summary,
+                true,
+            )
+            .unwrap()
+            .remove(0)
+            .sync_revision
+            .unwrap()
         };
         let first = revision();
         assert_eq!(first, revision());
@@ -1190,13 +1320,85 @@ mod tests {
         )
         .unwrap();
 
-        let rows = list_assignments(&conn, &user(&conn, "teacher"), &[], true, true).unwrap();
+        let rows = list_assignments(
+            &conn,
+            &user(&conn, "teacher"),
+            &[],
+            true,
+            AssignmentDetail::Summary,
+            true,
+        )
+        .unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows[0].last_activity_at,
             crate::timeutil::timestamp_opt(Some("2026-01-02 01:00:00".to_owned())).unwrap()
         );
         assert!(rows[1].last_activity_at.is_none());
+        assert!(rows[0].problems.is_empty());
+        assert_eq!(rows[0].problem_ids.len(), 1);
+        let details = list_assignments(
+            &conn,
+            &user(&conn, "student"),
+            &[],
+            false,
+            AssignmentDetail::Problems,
+            true,
+        )
+        .unwrap();
+        let info =
+            get_assignment(&conn, &user(&conn, "student"), &key("student", "base"), true, false)
+                .unwrap();
+        assert_eq!(details[0].problems, info.problems);
+        assert_eq!(info.assignment_score, None);
+        assert!(
+            info.user_name.is_none()
+                && info.user_login.is_none()
+                && info.last_activity_at.is_none()
+        );
+        assert!(details[0].problems[0].steps.is_empty());
+        assert!(info.sync_revision.is_some());
+        assert_eq!(details[0].sync_revision, info.sync_revision);
+        conn.execute("UPDATE commits SET score = 0 WHERE step_number = 2", []).unwrap();
+        let rows = list_assignments(
+            &conn,
+            &user(&conn, "teacher"),
+            &[],
+            true,
+            AssignmentDetail::SavedSteps,
+            true,
+        )
+        .unwrap();
+        let problem = &rows[0].problems[0];
+        assert_eq!(problem.first_step_number, 1);
+        assert_eq!(problem.problem_score, rows[0].assignment_score);
+        assert_eq!(problem.steps.len(), 2);
+        assert_eq!(problem.steps[0].score, Some(1.0));
+        let step = &problem.steps[1];
+        assert_eq!(step.step_number, 2);
+        assert_eq!(step.step_note, "Step");
+        assert_eq!(step.score, Some(0.0));
+        assert_eq!(
+            step.created_at,
+            crate::timeutil::timestamp_opt(Some("2026-01-01 00:00:00".into())).unwrap()
+        );
+        assert_eq!(step.updated_at, rows[0].last_activity_at);
+        assert!(rows[1].problems[0].steps.is_empty());
+        assert_eq!(rows[1].problems[0].last_step_number, 1);
+
+        // Older files-only commits stored a numeric zero without a report.
+        conn.execute("UPDATE commits SET report_card = 'null' WHERE step_number = 2", []).unwrap();
+        let legacy = list_assignments(
+            &conn,
+            &user(&conn, "teacher"),
+            &[],
+            true,
+            AssignmentDetail::SavedSteps,
+            true,
+        )
+        .unwrap();
+        assert_eq!(legacy[0].problems[0].steps[1].score, None);
+        assert_eq!(legacy[0].assignment_score, rows[0].assignment_score);
     }
 
     #[test]
@@ -1263,7 +1465,7 @@ mod tests {
             conn.execute("UPDATE commits SET report_card = ?, score = ?", params![report, score])
                 .unwrap();
             let assignment =
-                get_assignment(&conn, &student, &key("student", "base"), true).unwrap();
+                get_assignment(&conn, &student, &key("student", "base"), true, false).unwrap();
             assert_eq!(assignment.problems[0].current_step_number, expected_step);
             assert!(!assignment.problems[0].completed);
         }

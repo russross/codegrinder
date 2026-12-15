@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [package.metadata.grind]
-required = "3.2.1"
-recommended = "3.2.1"
+required = "3.3.0"
+recommended = "3.3.0"
 
 [[bin]]
 name = "codegrinder"

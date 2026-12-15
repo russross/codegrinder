@@ -3,7 +3,6 @@ import {
     AssignmentKey,
     AssignmentProblemProgress,
     AssignmentActionResult,
-    Commit,
     CommitSaveStatus,
     EventMessage,
     GetAssignmentRequest,
@@ -14,7 +13,6 @@ import {
     WorkspaceFileState,
 } from "./codegrinder";
 import { CodeGrinderServiceClient } from "./codegrinder.client";
-import { Timestamp } from "./google/protobuf/timestamp";
 import { GrpcWebFetchTransport } from "@protobuf-ts/grpcweb-transport";
 import type { RpcOptions } from "@protobuf-ts/runtime-rpc";
 
@@ -364,21 +362,17 @@ async function flushEditor(trigger: SyncTrigger): Promise<void> {
     throw new Error("Editor changes could not be synchronized; resolve the current file before continuing");
 }
 
-function buildCommit(problem: ProblemData, action: string, note: string): Commit {
+function buildCommit(problem: ProblemData, note: string): SaveWorkspaceCommitRequest {
     const currentAssignment = assignment;
     if (currentAssignment === null) {
         throw new Error("Assignment not loaded");
     }
-    const now = new Date();
-    return Commit.create({
+    return SaveWorkspaceCommitRequest.create({
         assignment: currentAssignment,
         problemId: problem.problemId,
         step: problem.currentStepNumber.toString(),
-        action,
         note,
         files: problem.workspace.studentSubmission(),
-        createdAt: Timestamp.fromDate(now),
-        updatedAt: Timestamp.fromDate(now),
     });
 }
 
@@ -386,7 +380,7 @@ async function fetchWorkspace(
     client: CodeGrinderServiceClient,
     assignmentKey: AssignmentKey,
     problemId: string,
-    stepNumber: bigint,
+    stepNumber: bigint | undefined,
     fileState: WorkspaceFileState = WorkspaceFileState.CURRENT,
 ): Promise<{
     problemId: string;
@@ -403,7 +397,7 @@ async function fetchWorkspace(
         GetWorkspaceRequest.create({
             assignment: assignmentKey,
             problemId,
-            stepNumber: stepNumber.toString(),
+            stepNumber: stepNumber?.toString(),
             fileState,
             includeContents: true,
             includeSolutionFiles: false,
@@ -418,7 +412,7 @@ async function loadProblem(
     assignmentKey: AssignmentKey,
     summary: AssignmentProblemProgress,
 ): Promise<ProblemData> {
-    const workspace = await fetchWorkspace(client, assignmentKey, summary.problemId, 0n);
+    const workspace = await fetchWorkspace(client, assignmentKey, summary.problemId, undefined);
     const problem = buildProblemData(summary, workspace);
     await refreshInstructions(problem);
     return problem;
@@ -607,12 +601,12 @@ async function persistCaptured(problem: ProblemData, captured = {
     saving: problem.saving,
     generation: problem.generation,
     revision: problem.workspace.revision(),
-    commit: buildCommit(problem, "", "exam interface: save"),
+    commit: buildCommit(problem, "exam interface: save"),
 }): Promise<void> {
     const { saving, generation, revision, commit } = captured;
     if (generation !== problem.generation || saving !== problem.saving) return;
     saving.submitted();
-    const saved = await createMainClient().saveWorkspaceCommit(SaveWorkspaceCommitRequest.create({ commit }), authOptions());
+    const saved = await createMainClient().saveWorkspaceCommit(commit, authOptions());
     if (problem.saving !== saving || problem.generation !== generation) {
         return;
     }
@@ -629,7 +623,7 @@ async function persistCaptured(problem: ProblemData, captured = {
 function enqueuePersistence(problem: ProblemData): Promise<boolean> {
     const captured = {
         saving: problem.saving, generation: problem.generation, revision: problem.workspace.revision(),
-        commit: buildCommit(problem, "", "exam interface: save"),
+        commit: buildCommit(problem, "exam interface: save"),
     };
     const operation = saveQueue.then(async () => {
         if (!captured.saving.isDirty(captured.revision)) return true;

@@ -558,8 +558,9 @@ fn validate_launch_signature(
 mod tests {
     use super::*;
     use crate::config::{IpFilterConfig, ServerConfig};
+    use crate::daycare::Commit;
     use crate::mutations::prepare_assignment_action;
-    use crate::proto::RunAssignmentActionRequest;
+    use crate::proto::{AssignmentDetail, RunAssignmentActionRequest};
     use crate::sessions::load_session_user_id;
     use crate::store;
     use std::path::PathBuf;
@@ -636,11 +637,15 @@ mod tests {
         let (conn, key, _, _) = fixture();
         let actor = store::load_user_by_id(&conn, "student").unwrap();
         assert!(matches!(
-            store::get_assignment(&conn, &actor, &key, true),
+            store::get_assignment(&conn, &actor, &key, true, true),
             Err(AppError::Forbidden(_))
         ));
-        assert!(store::list_assignments(&conn, &actor, &[], false, true).unwrap().is_empty());
-        let commit = crate::proto::Commit {
+        assert!(
+            store::list_assignments(&conn, &actor, &[], false, AssignmentDetail::Summary, true)
+                .unwrap()
+                .is_empty()
+        );
+        let commit = Commit {
             assignment: Some(key),
             problem_id: "problem".into(),
             step: 1,

@@ -16,7 +16,7 @@ pub fn check_workspace(root: &Path, items: &[AssignmentListItem], user_id: &str)
             courses
                 .entry(root.join(course_directory(&item.course_name)))
                 .or_default()
-                .insert(&key.problem_set_id, &item.problems);
+                .insert(&key.problem_set_id, &item.problem_ids);
         }
     }
     for (course, sets) in courses {
@@ -32,9 +32,9 @@ pub fn check_workspace(root: &Path, items: &[AssignmentListItem], user_id: &str)
             }
             report_git(&set, "problem set");
             if problems.len() > 1 {
-                report_entries(&set, true, |name| problems.iter().any(|p| p.problem_id == name));
+                report_entries(&set, true, |name| problems.iter().any(|p| p == name));
                 for problem in problems {
-                    let dir = set.join(&problem.problem_id);
+                    let dir = set.join(problem);
                     if dir.is_dir() && !dir.is_symlink() {
                         report_git(&dir, "problem");
                     }

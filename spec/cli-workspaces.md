@@ -31,7 +31,7 @@ Sync visits each problem in the configured workspace selected by the [sync rules
 
 Grade and action require every expected student file to exist and report missing paths before submission. Sync instead uses the current server bytes for missing student files, then restores those files locally after any required save. This distinction prevents sync from silently deleting missing official work while keeping execution inputs explicit.
 
-Workspace commits carry the assignment key, problem, step, files, note, and timestamps. Execution requests carry assignment identity and editable files; actor identity and timestamps come from the server. Preserve the assignment owner during instructor inspection; never turn inspection into an owner save.
+Workspace commits carry the assignment key, problem, step, files and note. Execution requests carry assignment identity and editable files; actor identity and timestamps come from the server. Preserve the assignment owner during instructor inspection; never turn inspection into an owner save.
 
 
 Sync
@@ -40,7 +40,7 @@ Sync
 *   `grind sync [-a|--all] [-v|--verbose]` checks all visible owner assignments. Always download new available sets and fully sync available sets containing the current directory. `--all` forces a full check for every available set. `--verbose` reports unchanged and skipped assignments too. Workspace and Git checks still cover all listed sets.
 *   Skip per-assignment RPCs only when the optional owner ListAssignments sync revision and a local fingerprint both match the last successful sync in .grind. Record the server revision observed before syncing. A save can require one extra full check on the next invocation. Missing cache data, older servers and uncertain scans require a full check. Fingerprint assignment identity, steps and sorted tree metadata (paths, kinds, file sizes and modification times), excluding .git trees and managed .grind. Never follow links during scans.
 
-1. `grind sync` downloads missing sets, visits every problem in selected sets and only for changed student bytes calls `SaveWorkspaceCommit` with empty action and note `grind sync`.
+1. `grind sync` downloads missing sets, visits every problem in selected sets and only for changed student bytes calls `SaveWorkspaceCommit` with note `grind sync`.
 2. Receive the save status; do not route sync through runtime preparation. The TA saves owner files and metadata and ignores supplied grading fields.
 3. Even without a save, restore missing student files from the gathered fallback and remove files outside the official system/student path set. Prune empty directories while preserving `.git` directories and their contents.
 
@@ -66,7 +66,7 @@ Grade
 
 Local grade output suppresses live events and replays the retained transcript on failure. The CLI follows a passing result for local advancement even for a non-owner inspection; the server's non-owner save result still prevents changes to the student's assignment. Local progress and server persistence must not be conflated. A failed local next-step update does not roll back a grade already saved at the TA.
 
-After a saved owner pass on the last step, read GetAssignment. If every scoped problem is complete, announce assignment completion and fully sync that assignment in its local directory, including cleanup and Git reporting. A sync failure warns without changing the grade result. Keep the LMS lock notice last.
+After a saved owner pass on the last step, read GetAssignment and use its availability and owner revision directly without another list search. If every scoped problem is complete, announce assignment completion and fully sync that assignment in its local directory, including cleanup and Git reporting. A sync failure warns without changing the grade result. Keep the LMS lock notice last.
 
 
 Other daycare actions

@@ -18,7 +18,7 @@ Initial assignment load
 5.  For each `AssignmentProblemProgress`, call `GetWorkspace` with:
 
     *   the assignment key and problem ID;
-    *   step number zero, selecting the student's current step;
+    *   step number omitted, selecting the student's current step;
     *   `WORKSPACE_FILE_STATE_CURRENT`;
     *   contents included; and
     *   solution files excluded.
@@ -61,7 +61,7 @@ The deadline controls when a save is requested. Network latency and an operation
 
 2.  Refresh the current step through `GetWorkspace`. Replace `systemOwnedFiles`; refresh the official student path set while retaining locally modified bytes for paths still owned by the student. Repopulate the live 9p tree only when the resulting official file set changes.
 
-3.  Build a `Commit` containing only `studentOwnedFiles`, with an empty action and note `exam interface: save`.
+3.  Build a `SaveWorkspaceCommitRequest` with assignment, problem, step, only `studentOwnedFiles` and note `exam interface: save`.
 
 4.  Call `SaveWorkspaceCommit` and record the submitted workspace revision as saved only when the response is `SAVED`. A newer concurrent revision remains unsaved, even if another problem has since been selected.
 
