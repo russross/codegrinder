@@ -1,0 +1,213 @@
+#!/bin/sh
+
+set -eu
+
+BIN_DIR=
+
+risclet_temp=
+installation_completed=false
+
+cleanup() {
+    exit_status=$?
+    if [ -n "$risclet_temp" ]; then
+        rm -f "$risclet_temp" || :
+    fi
+    if [ "$installation_completed" = false ]; then
+        printf '%s\n' 'FAILED: installation did not complete.' >&2
+    fi
+    trap - 0
+    exit "$exit_status"
+}
+trap cleanup 0
+trap 'exit 129' 1
+trap 'exit 130' 2
+trap 'exit 143' 15
+
+fail() {
+    printf 'update-risclet: %s\n' "$*" >&2
+    exit 1
+}
+
+succeed() {
+    printf 'SUCCESS: %s\n' "$*"
+    installation_completed=true
+}
+
+configure_risclet_version() {
+    version_input=$1
+    case "$version_input" in
+        v*) version_body=${version_input#v} ;;
+        *) version_body=$version_input ;;
+    esac
+
+    major_version=${version_body%%.*}
+    version_remainder=${version_body#*.}
+    [ "$version_remainder" != "$version_body" ] \
+        || fail "invalid risclet version: $version_input"
+    minor_version=${version_remainder%%.*}
+    patch_version=${version_remainder#*.}
+    [ "$patch_version" != "$version_remainder" ] \
+        || fail "invalid risclet version: $version_input"
+    case "$patch_version" in
+        *.*) fail "invalid risclet version: $version_input" ;;
+    esac
+    for version_component in "$major_version" "$minor_version" "$patch_version"; do
+        case "$version_component" in
+            ''|*[!0123456789]*) fail "invalid risclet version: $version_input" ;;
+        esac
+    done
+
+    risclet_requested_version=v$version_body
+}
+
+download() {
+    url=$1
+    destination=$2
+    description=$3
+    downloader_found=false
+
+    if command -v curl >/dev/null 2>&1; then
+        downloader_found=true
+        set --
+        case " $(curl --version 2>/dev/null) " in
+            *' brotli '*) set -- --compressed --header 'Accept-Encoding: br' ;;
+        esac
+        if curl "$@" --fail --silent --show-error --location --max-redirs 3 \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "$url" -o "$destination"; then
+            return
+        fi
+    fi
+    if command -v wget >/dev/null 2>&1; then
+        downloader_found=true
+        if wget -q -O "$destination" "$url" 2>/dev/null; then
+            return
+        fi
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        downloader_found=true
+        if python3 - "$url" "$destination" 2>/dev/null <<'PYTHON'
+import shutil
+import sys
+import urllib.request
+
+url = sys.argv[1]
+destination = sys.argv[2]
+with urllib.request.urlopen(url, timeout=60) as response:
+    with open(destination, "wb") as destination_file:
+        shutil.copyfileobj(response, destination_file)
+PYTHON
+        then
+            return
+        fi
+    fi
+
+    if [ "$downloader_found" = false ]; then
+        fail "curl, wget, or python3 is required to download $description"
+    fi
+    fail "could not download $description from $url"
+}
+
+reject_sudo_installation() {
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] \
+        && [ "$SUDO_USER" != root ]; then
+        fail 'run this installer without sudo'
+    fi
+}
+
+remove_legacy_binary() {
+    legacy_path=/usr/local/bin/$1
+    if [ ! -e "$legacy_path" ] && [ ! -L "$legacy_path" ]; then
+        return
+    fi
+
+    printf 'Removing legacy %s\n' "$legacy_path"
+    if [ "$(id -u)" -eq 0 ]; then
+        rm -f "$legacy_path" || fail "could not remove $legacy_path"
+        return
+    fi
+    command -v sudo >/dev/null 2>&1 \
+        || fail "sudo is required to remove $legacy_path"
+    sudo rm -f "$legacy_path" || fail "could not remove $legacy_path"
+}
+
+detect_platform() {
+    os_name=$(uname -s)
+    architecture=$(uname -m)
+    case "$os_name-$architecture" in
+        Linux-x86_64|Linux-amd64) platform=linux_amd64 ;;
+        Linux-aarch64|Linux-arm64) platform=linux_arm64 ;;
+        Darwin-x86_64|Darwin-amd64) platform=darwin_amd64 ;;
+        Darwin-aarch64|Darwin-arm64) platform=darwin_arm64 ;;
+        *) fail "unsupported platform: $os_name on $architecture" ;;
+    esac
+}
+
+install_file() {
+    if [ -f "$2" ] && cmp -s -- "$1" "$2"; then
+        rm -f -- "$1"
+        return 0
+    fi
+    mv -f -- "$1" "$2" || fail "could not install $2"
+}
+
+risclet_version() {
+    "$1" --version 2>/dev/null | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^v?[0-9]+\.[0-9]+\.[0-9]+$/) {
+                    sub(/^v/, "", $i)
+                    print "v" $i
+                    exit
+                }
+            }
+        }
+    '
+}
+
+install_risclet() {
+    requested_version=$1
+    installed_version=
+    if [ -x "$BIN_DIR/risclet" ]; then
+        installed_version=$(risclet_version "$BIN_DIR/risclet")
+    fi
+    if [ "$installed_version" = "$requested_version" ]; then
+        remove_legacy_binary risclet
+        return
+    fi
+
+    detect_platform
+    case "$platform" in
+        darwin_amd64) binary=risclet-x86_64-apple-darwin ;;
+        darwin_arm64) binary=risclet-aarch64-apple-darwin ;;
+        linux_amd64) binary=risclet-x86_64-unknown-linux-musl ;;
+        linux_arm64) binary=risclet-aarch64-unknown-linux-musl ;;
+    esac
+    printf 'Installing risclet %s\n' "$requested_version"
+    risclet_temp=$(mktemp "$BIN_DIR/.risclet.XXXXXX") \
+        || fail "could not create a temporary file in $BIN_DIR"
+    download "https://github.com/russross/risclet/releases/download/$requested_version/$binary" \
+        "$risclet_temp" "risclet $requested_version"
+    [ -s "$risclet_temp" ] || fail 'downloaded risclet binary is empty'
+    chmod -- 0755 "$risclet_temp" \
+        || fail 'could not make the downloaded risclet binary executable'
+    downloaded_version=$(risclet_version "$risclet_temp")
+    [ "$downloaded_version" = "$requested_version" ] \
+        || fail "downloaded risclet did not report version $requested_version"
+
+    remove_legacy_binary risclet
+    install_file "$risclet_temp" "$BIN_DIR/risclet"
+    risclet_temp=
+}
+
+[ "$#" -eq 1 ] || fail 'usage: update-risclet VERSION'
+configure_risclet_version "$1"
+
+reject_sudo_installation
+[ -n "${HOME:-}" ] || fail 'HOME is not set'
+BIN_DIR=$HOME/.local/bin
+[ "$BIN_DIR" != / ] || fail "refusing to install into $BIN_DIR"
+umask 022
+mkdir -p -- "$BIN_DIR" || fail "could not create $BIN_DIR"
+install_risclet "$risclet_requested_version"
+succeed "risclet $risclet_requested_version is installed."

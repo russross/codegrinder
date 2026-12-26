@@ -61,7 +61,7 @@ class BuildTests(unittest.TestCase):
         # Only build definitions and tiny fixtures enter the disposable checkout.
         for name in (
             "Makefile", "scripts", "server/Makefile", "grind/Makefile", "stepper/Makefile",
-            "legacyweb", "grind/index.html", "grind/update-grind", "client", "vms", "tests/Makefile",
+            "legacyweb", "grind/index.html", "grind/update-grind", "grind/update-risclet", "client", "vms", "tests/Makefile",
             "macos-minimal-sdk/Makefile", "macos-minimal-sdk/versions.inc", "macos-minimal-sdk/update.sh",
         ):
             source = ROOT / name
@@ -165,7 +165,7 @@ class BuildTests(unittest.TestCase):
 
     def test_grind_static_assets_publish_to_the_download_directory(self) -> None:
         self.make("grind", "static-dist")
-        for name in ("index.html", "update-grind"):
+        for name in ("index.html", "update-grind", "update-risclet"):
             deployed = self.root / "mnt/grind" / name
             self.assertEqual(deployed.read_bytes(), (self.root / "grind" / name).read_bytes())
         self.make("grind", "mostlyclean")
@@ -178,7 +178,7 @@ class BuildTests(unittest.TestCase):
         self.make("grind", "grind-linux-amd64")
         directory = self.root / "mnt/grind"
         paths = [directory / name for name in (
-            "grind.linux_amd64", "grind.linux_amd64.br", "index.html.br", "update-grind.br",
+            "grind.linux_amd64", "grind.linux_amd64.br", "index.html.br", "update-grind.br", "update-risclet.br",
         )]
         published = [path.stat().st_ino for path in paths]
 

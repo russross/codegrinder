@@ -22,7 +22,7 @@ Version and login
 
 `grind version` prints `grind {version}` without config reads or network access.
 
-`grind upgrade` takes no arguments and runs `update-grind grind HOSTNAME` using the configured server hostname without contacting the server, regardless of the installed version. Success prints `grind upgraded successfully` and exits with status 0; failure exits unsuccessfully. If no executable updater exists in `PATH`, report manual upgrade guidance.
+`grind upgrade` takes no arguments and downloads `https://HOSTNAME/grind/update-grind` with curl using the configured hostname and runs the complete script with POSIX sh and arguments `grind HOSTNAME` without opening a session, regardless of the installed version. Success prints `grind upgraded successfully` and exits with status 0; failure exits unsuccessfully.
 
 1. `grind login <hostname> <token>` requires exactly those two arguments; other shapes print login guidance and fail. Exchange the one-time Canvas token through `Hello` at that host.
 2. Require an authenticated user and enforce the returned version policy before writing configuration. The session key returned by this exchange becomes the configured authentication source.
@@ -31,7 +31,7 @@ Version and login
 
 Every later command that opens a server session first calls authenticated `Hello` with an empty token and the configured key in `authorization: Bearer SESSION_KEY`. Enforce versions and refresh cached roles if changed; do not replace the key with the empty key normally returned by session validation.
 
-Below the required version, attempt executable `update-grind` from `PATH` when available, then exit and require rerunning the command even after a successful upgrade. Without an updater, fail with upgrade guidance. Below only the recommended version, an updater attempt or warning allows the current command to continue. Updater arguments identify `grind` and the server hostname. Neither path bypasses the required-version gate.
+Below the required version, use the same on-demand download as explicit upgrades, then exit and require rerunning the command even after a successful upgrade. Below only the recommended version, attempt the same upgrade and allow the current command to continue. Updater arguments identify `grind` and the server hostname. Neither path bypasses the required-version gate.
 
 The updater requests Brotli only if curl advertises support. Otherwise downloads use an uncompressed response. Session setup uses a ten-second ordinary deadline including connection establishment. Execution uses its own 120-second default. The global `--timeout SECONDS` and `--daycare-timeout SECONDS` override these independently even when hidden from student help.
 
@@ -71,4 +71,4 @@ Each search term must match the combined set and problem IDs, notes or tags. Aut
 Installing the native tools
 ---------------------------
 
-The download page supplies the per-user installer and a copyable `grind login HOST TOKEN` command after a Canvas CLI launch. `update-grind grind HOSTNAME` installs under `$HOME/.local/bin` on AMD64 and ARM64 Linux and macOS. It downloads grind and its updater into temporary files, validates both before replacement, installs the executable files, and creates a relative `stepper -> grind` symlink when that name is unused. The installer handles shell startup PATH configuration without adding the same line repeatedly. Its separate `risclet VERSION` mode reuses a matching installation or downloads and verifies the requested upstream release. Both modes clean up temporary downloads on failure.
+The download page supplies the per-user installer and a copyable `grind login HOST TOKEN` command after a Canvas CLI launch. `update-grind grind HOSTNAME` installs under `$HOME/.local/bin` on AMD64 and ARM64 Linux and macOS. It validates and installs the downloaded grind executable, removes any obsolete per-user update-grind, and creates a relative `stepper -> grind` symlink when that name is unused. The installer handles shell startup PATH configuration without adding the same line repeatedly. The separate `update-risclet VERSION` script reuses a matching installation or downloads and verifies the requested upstream release. Both scripts clean up temporary downloads on failure.

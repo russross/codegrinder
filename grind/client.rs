@@ -15,11 +15,9 @@ use crate::proto::codegrinder::{
 use crate::version::CURRENT_VERSION;
 use semver::Version;
 use std::collections::BTreeMap;
-use std::env;
 use std::ffi::OsStr;
 use std::fmt::Debug;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt;
 use std::process::Stdio;
 use std::str::FromStr;
 use std::time::Duration;
@@ -276,30 +274,23 @@ pub async fn check_version(response: &HelloResponse, host: &str) -> Result<()> {
     let required = Version::parse(&version.grind_version_required)
         .map_err(|error| CliError::Message(error.to_string()))?;
     if required > current {
-        if let Some(updater) = updater_in_path() {
-            return required_upgrade(&updater, host).await;
+        eprintln!(
+            "this is grind version {CURRENT_VERSION}, but the server requires {required} or higher"
+        );
+        if upgrade_grind(host).await {
+            return fail("grind upgraded; try the command again");
         }
-        fail(format!(
-            "this is grind version {CURRENT_VERSION}, but the server requires {} or higher\n  you must upgrade to continue",
-            version.grind_version_required
-        ))?;
+        return fail("grind upgrade failed; you must upgrade to continue");
     }
     let recommended = Version::parse(&version.grind_version_recommended)
         .map_err(|error| CliError::Message(error.to_string()))?;
     if recommended > current {
-        if let Some(updater) = updater_in_path() {
-            if upgrade_grind(&updater, host).await {
-                eprintln!("grind upgraded; continuing");
-            } else {
-                eprintln!("grind upgrade failed; continuing");
-            }
-            return Ok(());
+        if upgrade_grind(host).await {
+            eprintln!("grind upgraded; continuing");
+        } else {
+            eprintln!("grind upgrade failed; continuing");
+            eprintln!("please upgrade to {recommended} or higher as soon as possible");
         }
-        eprintln!(
-            "this is grind version {CURRENT_VERSION}, but the server recommends {} or higher",
-            version.grind_version_recommended
-        );
-        eprintln!("  please upgrade as soon as possible");
     }
     Ok(())
 }
@@ -307,46 +298,37 @@ pub async fn check_version(response: &HelloResponse, host: &str) -> Result<()> {
 // Explicit upgrades use the configured host without opening a server session.
 pub async fn command_upgrade() -> Result<()> {
     let config = load_config()?;
-    let updater = updater_in_path().ok_or_else(|| {
-        CliError::Message("update-grind not found in PATH; you must upgrade grind manually".into())
-    })?;
-    if !upgrade_grind(&updater, &config.host).await {
+    if !upgrade_grind(&config.host).await {
         return fail("grind upgrade failed");
     }
     println!("grind upgraded successfully");
     Ok(())
 }
 
-async fn required_upgrade(updater: &Path, host: &str) -> Result<()> {
-    if upgrade_grind(updater, host).await {
-        return fail("grind upgraded; try the command again");
-    }
-    fail("grind upgrade failed")
-}
-
-fn updater_in_path() -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    updater_in_paths(&path)
-}
-
-fn updater_in_paths(path: &OsStr) -> Option<PathBuf> {
-    env::split_paths(path).map(|directory| directory.join("update-grind")).find(|candidate| {
-        candidate
-            .metadata()
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    })
-}
-
-async fn upgrade_grind(updater: &Path, host: &str) -> bool {
+async fn upgrade_grind(host: &str) -> bool {
     let Some(hostname) = server_hostname(host) else {
         return false;
     };
-    Command::new(updater)
-        .arg("grind")
-        .arg(hostname)
+    let download = Command::new("curl")
+        .args(["-fsSL", "--proto", "=https", "--max-redirs", "3"])
+        .arg(format!("https://{hostname}/grind/update-grind"))
+        .stdin(Stdio::null())
+        .output()
+        .await;
+    let Ok(output) = download else {
+        eprintln!("could not run curl to download update-grind");
+        return false;
+    };
+    if !output.status.success() || !output.stdout.starts_with(b"#!/bin/sh\n") {
+        eprintln!("could not download update-grind from {hostname}");
+        return false;
+    }
+    Command::new("sh")
+        .arg("-c")
+        .arg(OsStr::from_bytes(&output.stdout))
+        .args(["update-grind", "grind", &hostname])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .status()
         .await
         .is_ok_and(|status| status.success())
@@ -460,14 +442,9 @@ fn summarize_debug(message: &impl Debug) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::env;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
-    use tempfile::tempdir;
-
-    use super::{timed_request, updater_in_paths, upgrade_grind};
+    use super::{server_hostname, timed_request};
 
     #[test]
     fn rpc_timeout_is_encoded_as_grpc_timeout_metadata() {
@@ -480,37 +457,10 @@ mod tests {
     }
 
     #[test]
-    fn updater_lookup_skips_non_executable_matches() {
-        let first = tempdir().expect("create first PATH directory");
-        let second = tempdir().expect("create second PATH directory");
-        fs::write(first.path().join("update-grind"), "not executable")
-            .expect("write non-executable updater");
-        let executable = second.path().join("update-grind");
-        fs::write(&executable, "#!/bin/sh\nexit 0\n").expect("write executable updater");
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
-            .expect("make updater executable");
-        let path = env::join_paths([first.path(), second.path()]).expect("construct PATH");
-
-        assert_eq!(updater_in_paths(&path), Some(executable));
-    }
-
-    #[tokio::test]
-    async fn upgrade_passes_mode_and_hostname_to_updater() {
-        let directory = tempdir().expect("create updater directory");
-        let updater = directory.path().join("update-grind");
-        let arguments = directory.path().join("update-grind.args");
-        fs::write(&updater, "#!/bin/sh\nprintf '%s\\n%s\\n' \"$1\" \"$2\" >\"${0}.args\"\n")
-            .expect("write updater");
-        fs::set_permissions(&updater, fs::Permissions::from_mode(0o755))
-            .expect("make updater executable");
-
-        assert!(
-            upgrade_grind(&updater, "https://dev.russross.com:443/api").await,
-            "updater should succeed"
-        );
+    fn upgrade_uses_configured_hostname() {
         assert_eq!(
-            fs::read_to_string(arguments).expect("read updater arguments"),
-            "grind\ndev.russross.com\n"
+            server_hostname("https://dev.russross.com:443/api").as_deref(),
+            Some("dev.russross.com")
         );
     }
 }
